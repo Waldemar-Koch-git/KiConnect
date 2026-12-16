@@ -686,8 +686,15 @@ header {
 
 
 /* Thinking / Reasoning toggle */
+.thinking-block { margin-bottom: 8px; }
+.thinking-block summary { cursor: pointer; font: 12px 'IBM Plex Mono', monospace; color: var(--accent2); }
+.thinking-block pre {
+  font-size: 12px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere;
+  margin: 6px 0; padding: 8px; background: var(--surface2); border-radius: 6px;
+}
 
 .thinking-group { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.thinking-picker { position: relative; }
 .thinking-toggle {
   position: relative;
   display: flex; align-items: center; gap: 6px;
@@ -699,7 +706,42 @@ header {
   color: var(--muted); transition: all 0.2s; user-select: none;
 }
 .thinking-toggle:hover  { border-color: var(--accent2); color: var(--text); }
-.thinking-toggle.active { border-color: var(--accent2); background: rgba(124, 92, 252, 0.12); color: var(--accent2); }
+.thinking-toggle.active, .thinking-toggle[aria-expanded="true"] { border-color: var(--accent2); color: var(--accent2); }
+.thinking-toggle { white-space: nowrap; }
+.thinking-toggle .thinking-value { color: var(--text); white-space: nowrap; }
+.thinking-toggle.active .thinking-value { color: var(--accent2); }
+.thinking-toggle::after {
+  content: ''; width: 6px; height: 6px; margin: -3px 2px 0 3px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.thinking-toggle[aria-expanded="true"]::after { transform: rotate(225deg); margin-top: 3px; }
+.thinking-toggle:disabled { cursor: default; }
+.thinking-toggle:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+.thinking-menu {
+  position: absolute; inset-inline-start: 0; top: calc(100% + 5px); z-index: 20;
+  width: max-content; min-width: 100%; max-width: calc(100vw - 16px);
+  max-height: min(320px, 65vh); overflow: auto; padding: 4px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 8px 22px rgb(0 0 0 / 24%);
+}
+.thinking-menu button:not([hidden]) {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  width: 100%; padding: 7px 10px; text-align: start; font: 12px 'IBM Plex Mono', monospace;
+  border: 1px solid transparent; border-radius: 6px; cursor: pointer;
+  background: transparent; color: var(--text);
+}
+.thinking-menu button::after { content: '✓'; visibility: hidden; color: var(--accent2); }
+.thinking-menu button[aria-checked="true"]::after { visibility: visible; }
+.thinking-menu button:not([hidden])[aria-checked="true"] {
+  background: color-mix(in srgb, var(--accent2) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent2) 40%, var(--border));
+  font-weight: 600;
+}
+.thinking-menu button:not([hidden]):is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent2) 18%, var(--surface2));
+  border-color: var(--accent2); outline: none;
+}
 .thinking-toggle .brain-icon { font-size: 14px; }
 .thinking-intensity {
   display: none; align-items: center; gap: 6px;
@@ -1408,7 +1450,19 @@ body.multiselect-active .chat-item-menu { display: none !important; }
 }
 .bubble code { font-family: 'IBM Plex Mono', monospace; font-size: 13px; }
 .code-block  { position: relative; margin: 8px 0; }
+.bubble.streaming .code-clarification { display: none; }
 .code-block pre { margin: 0; border-radius: 0 0 8px 8px; }
+.code-block .numbered-code {
+  --code-gutter: 7ch;
+  position: relative; direction: ltr; text-align: left;
+  padding-left: var(--code-gutter); counter-reset: code-line;
+}
+.numbered-code .code-line::before {
+  counter-increment: code-line; content: counter(code-line);
+  position: absolute; left: 0; width: 5ch; text-align: right;
+  color: var(--muted); user-select: none; pointer-events: none;
+}
+.numbered-code .code-line:empty::after { content: ''; display: inline-block; }
 .code-block-header {
   display: flex; align-items: center; justify-content: space-between;
   background: #0a0c10;
@@ -1499,6 +1553,19 @@ mjx-assistive-mml { pointer-events: none; user-select: none; }
 
 /* Input zone */
 
+.chat-clarification {
+  margin: 0 0 8px; padding: 8px 14px;
+  max-height: min(32vh, 18rem); overflow: auto; overflow-wrap: anywhere;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); color: var(--text); font-size: 13px;
+}
+.chat-clarification-options, .chat-clarification-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.chat-clarification button {
+  max-width: 100%; padding: 4px 8px; text-align: start; overflow-wrap: anywhere;
+  border: 1px solid var(--border); border-radius: 7px;
+  background: var(--surface2); color: var(--text); font: inherit; cursor: pointer;
+}
+.chat-clarification button:is([aria-pressed="true"], :hover, :focus-visible) { border-color: var(--accent); }
 .input-zone {
   padding: 16px 24px 20px; background: var(--bg);
   border-top: 1px solid var(--border);
@@ -2040,7 +2107,8 @@ textarea::placeholder { color: var(--muted); }
   font-size: 11px; padding: 3px 8px; border-radius: 6px; cursor: pointer;
   font-family: 'IBM Plex Mono', monospace; transition: all 0.15s;
 }
-.battle-winner-btn:hover { color: var(--green); border-color: var(--green); }
+.battle-winner-btn:enabled:hover { color: var(--green); border-color: var(--green); }
+.battle-winner-btn:disabled { opacity: .55; cursor: default; }
 @media (max-width: 640px) {
   .battle-tile-grid { grid-template-columns: 1fr; }
 }
@@ -2075,12 +2143,28 @@ textarea::placeholder { color: var(--muted); }
 
 
 /* Print */
+#printChatTitle { display: none; }
 @media print {
-  /* Force page white regardless of theme; otherwise color-adjust:exact below also force-prints the dark body bg. */
-  html, body { background: #fff !important; }
+  /* Reuse the theme tokens so nested content also gets paper-friendly colors. */
+  :root {
+    color-scheme: light;
+    --bg: #fff;
+    --surface: #fff;
+    --surface2: #ededed;
+    --border: #888;
+    --text: #111;
+    --muted: #444;
+    --accent: #1a56cc;
+    --accent2: #563591;
+    --green: #165a35;
+    --red: #861b1b;
+    --user-bg: #f0f4ff;
+    --ai-bg: #f9f9f9;
+  }
+  html, body { background: var(--bg) !important; color: var(--text); }
 
-  /* Force these elements' backgrounds to print (Chrome/Edge drop them by default); scoped narrowly to avoid printing dark-theme panels too. */
-  .note-print, .bubble, .math-block, .math-inline, mjx-container, mjx-container * {
+  /* Keep the pale content backgrounds when the browser allows them. */
+  .note-print, .bubble, .print-single-bubble, .math-block, .math-inline, mjx-container, mjx-container * {
     -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; color-adjust: exact !important;
   }
 
@@ -2114,7 +2198,7 @@ textarea::placeholder { color: var(--muted); }
   }
 
   /* Bubbles: readable, page-break-friendly */
-  .message-row          { page-break-inside: avoid; break-inside: avoid; margin-bottom: 12pt; }
+  .message-row          { page-break-inside: avoid; break-inside: avoid; margin-bottom: 12pt; animation: none; }
   .bubble-wrap          { width: 100% !important; max-width: 100% !important; }
   .bubble {
     background: #fff !important;
@@ -2125,15 +2209,16 @@ textarea::placeholder { color: var(--muted); }
     font-size: 11pt !important;
     line-height: 1.5 !important;
   }
-  .message-row.user .bubble { background: #f0f4ff !important; border-color: #b0bfee !important; }
-  .message-row.ai   .bubble { background: #f9f9f9 !important; }
+  .message-row.user .bubble { background: var(--user-bg) !important; border-color: #b0bfee !important; }
+  .message-row.ai   .bubble { background: var(--ai-bg) !important; }
   .bubble ul, .bubble ol    { padding-left: 1.5em !important; margin: 4pt 0 !important; }
   .bubble h1, .bubble h2, .bubble h3 { color: #111 !important; margin: 8pt 0 4pt !important; }
-  .bubble a  { color: #1a56cc !important; }
-  .bubble blockquote { color: #333 !important; border-left-color: var(--accent) !important; }
+  :is(.bubble, .print-single-bubble, .note-print) a { color: var(--accent) !important; }
+  :is(.bubble, .print-single-bubble, .note-print) blockquote {
+    color: var(--muted) !important; border-left: 2pt solid var(--border);
+  }
 
-  /* Agentic tool-call trace (injected by kiconnect-agent.js) - print-safe
-     colors instead of dark-theme vars; <details> handles open/closed. */
+  /* Agent tool traces use print colors and keep their disclosure state. */
   details.agent-trace {
     border: 1pt solid #ccc !important; border-radius: 8pt !important;
     padding: 5pt 9pt !important; margin: 5pt 0 !important;
@@ -2141,15 +2226,45 @@ textarea::placeholder { color: var(--muted); }
     page-break-inside: avoid; break-inside: avoid;
   }
   details.agent-trace summary { font-family: 'IBM Plex Mono', monospace !important; font-size: 9.5pt !important; color: #111 !important; }
+  /* Tool labels and status badges otherwise keep their screen theme colors. */
+  details.agent-trace summary :is(b, .agent-trace-label, .agent-trace-subject, .agent-trace-status) {
+    color: #111 !important;
+  }
+  details.agent-trace summary .agent-trace-status { font-weight: 600; font-style: normal; }
+  details.agent-trace:is(.agent-trace-status-error, .agent-trace-status-rejected) .agent-trace-status { color: #861b1b !important; }
+  details.agent-trace:is(.agent-trace-status-running, .agent-trace-status-pending) .agent-trace-status { color: #684100 !important; }
+  details.agent-trace.agent-trace-status-simulated .agent-trace-status { color: #493180 !important; }
   details.agent-trace[data-status="error"],
   details.agent-trace[data-status="rejected"]  { border-color: #e74c3c !important; }
   details.agent-trace[data-status="pending"]   { border-color: #f39c12 !important; }
   details.agent-trace[data-status="simulated"] { border-color: #7c5cfc !important; }
-  details.agent-trace pre, details.agent-trace code { color: #111 !important; background: rgba(0,0,0,0.05) !important; }
+  details.agent-trace code { color: #111 !important; background: rgba(0,0,0,0.05) !important; }
 
-  /* Code blocks */
-  .bubble pre  { white-space: pre-wrap !important; word-break: break-word !important; font-size: 9pt !important; background: #f4f4f4 !important; border: 1pt solid #ddd !important; padding: 6pt !important; page-break-inside: avoid; break-inside: avoid; }
+  /* The theme can paint a background and inset shadow on the wrapper. */
+  .code-block { background: transparent !important; border: 0 !important; box-shadow: none !important; }
   .code-block-header { display: none !important; }
+  :is(.bubble, .print-single-bubble, .note-print) pre {
+    background: #f4f4f4 !important; color: #111 !important;
+    border: 1pt solid #ddd !important; border-radius: 4pt;
+    padding: 6pt 6pt 6pt var(--code-gutter, 6pt) !important;
+    white-space: pre-wrap !important; word-break: break-word !important; font-size: 9pt !important;
+    page-break-inside: avoid; break-inside: avoid;
+  }
+  .code-block .numbered-code { font-family: 'IBM Plex Mono', monospace; overflow: visible; }
+  .code-block .numbered-code > code { font: inherit; }
+  :is(.bubble, .print-single-bubble, .note-print) pre code { background: transparent !important; color: inherit !important; padding: 0; }
+
+  /* Match the disclosure state in both full-chat and single-answer prints. */
+  details.thinking-block:not([open]) { display: none !important; }
+  details.thinking-block[open] summary {
+    color: #111 !important; font-size: 10pt; font-weight: 600; break-after: avoid;
+  }
+  details.thinking-block[open] pre {
+    color: #111 !important; background: #f5f5f5 !important; font-size: 10pt !important;
+    white-space: pre-wrap !important; overflow-wrap: anywhere; overflow: visible !important;
+    max-height: none !important; page-break-inside: auto !important; break-inside: auto !important;
+  }
+  .message-row:has(details.thinking-block[open]) { display: block; page-break-inside: auto; break-inside: auto; }
 
   /* Formulas: avoid page-break splitting; drop themed .MathJax color so it
      prints black instead of near-white (light-on-dark theme color). */
@@ -2157,14 +2272,20 @@ textarea::placeholder { color: var(--muted); }
     page-break-inside: avoid !important; break-inside: avoid !important;
     overflow: visible !important;
   }
-  .bubble .MathJax { color: #111 !important; }
+  :is(.bubble, .print-single-bubble, .note-print) .MathJax { color: var(--text) !important; }
 
   /* Tables */
-  table { page-break-inside: avoid; break-inside: avoid; border-collapse: collapse; }
-  th, td { border: 1pt solid #bbb !important; padding: 4pt 8pt !important; color: #111 !important; }
+  :is(.bubble, .print-single-bubble, .note-print) table {
+    display: table; width: 100%; overflow-wrap: anywhere;
+    page-break-inside: avoid; break-inside: avoid; border-collapse: collapse;
+  }
+  :is(.bubble, .print-single-bubble, .note-print) :is(th, td) {
+    border: 1pt solid var(--border) !important; padding: 4pt 8pt !important; color: var(--text) !important;
+  }
+  :is(.bubble, .print-single-bubble, .note-print) th { background: var(--surface2) !important; }
 
   /* Personal notes: print the rendered content, not the interactive edit UI */
-  .note-holder            { display: block !important; opacity: 1 !important; margin-top: 6pt !important; }
+  .note-holder            { display: block !important; opacity: 1 !important; margin-top: 6pt !important; transition: none; }
   .note-toggle-btn,
   .note-box               { display: none !important; }
   .note-print ul, .note-print ol { padding-left: 1.5em !important; margin: 4pt 0 !important; }
@@ -2182,7 +2303,7 @@ textarea::placeholder { color: var(--muted); }
     page-break-inside: avoid; break-inside: avoid;
   }
   .note-print:empty       { display: none !important; }
-  .note-print:before      { content: "🗒️ " attr(data-label); display: block; font-size: 8pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; color: #a9821f !important; margin-bottom: 3pt; }
+  .note-print:before      { content: "🗒️ " attr(data-label); display: block; font-size: 8pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; color: #76570e; margin-bottom: 3pt; }
 
   /* Single-bubble print (printSingleBubble() in _js/ui/misc-ui.js): show only
      the preview overlay's already-rendered content. */
@@ -2196,7 +2317,7 @@ textarea::placeholder { color: var(--muted); }
     box-shadow: none !important; background: #fff !important; color: #111 !important;
     font-family: Georgia, 'Times New Roman', serif; font-size: 12pt; line-height: 1.65;
   }
-  body.printing-single-bubble #printSingleBox h3,
+  body.printing-single-bubble #printSingleBox > h3,
   body.printing-single-bubble .print-single-actions { display: none !important; }
   body.printing-single-bubble #printSingleMeta {
     color: #555 !important; font-size: 10pt !important;
@@ -2205,20 +2326,6 @@ textarea::placeholder { color: var(--muted); }
   body.printing-single-bubble .print-single-bubble {
     overflow: visible !important; background: none !important; border: none !important;
     padding: 0 !important; color: #111 !important; font-size: 12pt !important;
-  }
-  /* Same overrides as .bubble above, kept in sync for identical output. */
-  body.printing-single-bubble .print-single-bubble blockquote { color: #333 !important; border-left-color: var(--accent) !important; }
-  body.printing-single-bubble .print-single-bubble a          { color: #1a56cc !important; }
-  body.printing-single-bubble .print-single-bubble table      { page-break-inside: avoid; break-inside: avoid; }
-  body.printing-single-bubble .print-single-bubble th,
-  body.printing-single-bubble .print-single-bubble td         { color: #111 !important; }
-  body.printing-single-bubble .print-single-bubble pre        { page-break-inside: avoid; break-inside: avoid; }
-  body.printing-single-bubble .print-single-bubble .MathJax   { color: #111 !important; }
-  body.printing-single-bubble .print-single-bubble .math-block,
-  body.printing-single-bubble .print-single-bubble .math-inline,
-  body.printing-single-bubble .print-single-bubble mjx-container {
-    page-break-inside: avoid !important; break-inside: avoid !important; overflow: visible !important;
-    -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important;
   }
 }
 

@@ -1,6 +1,8 @@
+import { splitThinking, transferThinkingView } from './thinking-block.js';
+import { extractClarification } from './clarification.js';
 import { save } from '../auth/storage.js';
-import { _finalizeAIRowInPlace, appendToMessages, buildMsgEl, escHtml, openImageLightbox, removeTyping, scrollToBottom, typesetMath, updateChatTokenTotal } from './chat-render.js';
-import { _finishLiveStreamUI, _makeRunId, _runBubbleEl, _streamAIResponse, activeRuns, syncComposerStreamingUI } from './chat-send.js';
+import { _finalizeAIRowInPlace, appendToMessages, applySiblingVariant, buildMsgEl, escHtml, openImageLightbox, removeTyping, typesetMath, updateChatTokenTotal } from './chat-render.js';
+import { _finishLiveStreamUI, _makeRunId, _runBubbleEl, _streamAIResponse, activeRuns, notifyAssistantReply, syncComposerStreamingUI } from './chat-send.js';
 import { currentChat, getActiveContainer, getActivePath, renderSidebar } from './chat-sidebar.js';
 import { t, tf } from '../core/i18n.js';
 import { state } from '../core/state.js';
@@ -60,13 +62,15 @@ export function handleEditImageAttach(e) {
 
 export async function _runStreamAndAttach(chat, messages, provider, typingId, documentIds, opts) {
   let assistantText = '', usageData = null, streamEl = null;
+  let failed = false, completed = false;
   // Generated here (not inside _streamAIResponse) so it's known even if that
   // call throws before returning — _streamAIResponse registers the run in
   // activeRuns synchronously before its first await.
   const runId = _makeRunId(chat && chat.id);
   try {
-    const result = await _streamAIResponse(messages, provider, typingId, documentIds, { ...(opts || {}), runId });
+    const result = await _streamAIResponse(messages, provider, typingId, documentIds, { ...opts, chatId: chat.id, runId });
     assistantText = result.text; usageData = result.usage; streamEl = result.el;
+    completed = true;
   } catch (e) {
     removeTyping(typingId);
     if (e.name === 'AbortError') {
@@ -77,12 +81,11 @@ export async function _runStreamAndAttach(chat, messages, provider, typingId, do
       streamEl = _runBubbleEl(run);
       const pendingBubble = streamEl?.querySelector('.bubble');
       if (pendingBubble?.querySelector('.dots')) pendingBubble.textContent = assistantText;
-      _finishLiveStreamUI();
+      _finishLiveStreamUI(run);
     } else {
       _runBubbleEl(activeRuns.get(runId))?.remove();
       assistantText = chatgptErrorMarkup(e, 'js.errorPrefix', 'e') || tf('js.errorPrefix', { e: escHtml(e.message) });
-      const errEl = buildMsgEl({ role: 'assistant', content: assistantText }, undefined);
-      appendToMessages(errEl); scrollToBottom(); setStatus('red');
+      failed = true;
     }
   }
 
@@ -90,37 +93,43 @@ export async function _runStreamAndAttach(chat, messages, provider, typingId, do
   // from the registry (not live config.model), so a header model-switch
   // mid-stream can never mislabel a finished answer.
   const modelUsed = activeRuns.get(runId)?.model ?? state.config.model;
-  if (assistantText) _attachAIActions(chat, assistantText, usageData, streamEl, modelUsed);
+  const run = activeRuns.get(runId);
+  const content = assistantText || run?.thinkingText || run?.questions?.length
+    ? _attachAIActions(chat, assistantText, usageData, streamEl, modelUsed, run, completed) : '';
   activeRuns.delete(runId);
   // The sidebar's live-indicator dot for `chat` needs to disappear now
   // that its run is gone; the composer button only changes if `chat` is
   // on screen.
   renderSidebar();
   syncComposerStreamingUI();
-  if (chat === currentChat()) setStatus('green');
+  if (chat === currentChat()) setStatus(failed ? 'red' : 'green');
+  if (completed) notifyAssistantReply(chat, content);
 }
 
-export function _attachAIActions(chat, assistantText, usageData, streamEl, modelUsed) {
+export function _attachAIActions(chat, assistantText, usageData, streamEl, modelUsed, run, completed) {
+  const answer = run?.thinkingText
+    ? { content: assistantText, _thinking: run.thinkingText }
+    : splitThinking(assistantText);
+  if (completed) Object.assign(answer, extractClarification(answer.content, run?.questions));
+  if (!completed) answer._incomplete = true;
   if (modelUsed === undefined) modelUsed = state.config.model; // fallback for any other caller
   if (chat._pendingRegenMsg) {
     // Regeneration: push new sibling with empty tail onto the branch node.
     // _note/_noteOpen start fresh (undefined/false) — a regenerated answer
     // is new content and must not inherit the note from the previous variant.
     const msg = chat._pendingRegenMsg;
-    const newSibling = { content: assistantText, _model: modelUsed, _usage: usageData || undefined, _note: undefined, _noteOpen: false, tail: [] };
+    const newSibling = { ...answer, _model: modelUsed, _usage: usageData || undefined, _note: undefined, _noteOpen: false, tail: [] };
+    transferThinkingView(run, newSibling);
     msg._siblings.push(newSibling);
     msg._siblingIdx = msg._siblings.length - 1;
     // Sync live fields to the new active variant
-    msg.content   = newSibling.content;
-    msg._model    = newSibling._model;
-    msg._usage    = newSibling._usage;
-    msg._note     = newSibling._note;
-    msg._noteOpen = newSibling._noteOpen;
+    applySiblingVariant(msg, newSibling);
     delete chat._pendingRegenMsg;
   } else {
     // Normal send: append to the active container (chat.messages or deepest active tail)
     const container = getActiveContainer(chat);
-    const msgObj = { role: 'assistant', content: assistantText, _model: modelUsed };
+    const msgObj = { role: 'assistant', ...answer, _model: modelUsed };
+    transferThinkingView(run, msgObj);
     if (usageData) msgObj._usage = usageData;
     container.push(msgObj);
   }
@@ -131,25 +140,21 @@ export function _attachAIActions(chat, assistantText, usageData, streamEl, model
   const path = getActivePath(chat);
   const idx = path.length - 1;
   const messagesEl = document.getElementById('messages');
-  const emptyState = document.getElementById('emptyState');
 
   // Only touch #messages if `chat` is on screen — otherwise the saved
   // answer renders correctly next time this chat opens.
   if (chat === currentChat()) {
-    if (!_finalizeAIRowInPlace(streamEl, path[idx], idx)) {
-      // Fallback: streamEl is missing/detached — build a fresh row the old
-      // way. Still avoid replacing an unrelated node: fall back to the last
-      // message row, never the #chatTokenTotal footer div.
+    if (answer.content !== assistantText || !_finalizeAIRowInPlace(streamEl, path[idx], idx)) {
       const newRow = buildMsgEl(path[idx], idx);
-      const oldRow = (streamEl && streamEl.parentNode === messagesEl) ? streamEl : messagesEl.lastElementChild;
-      if (oldRow && oldRow !== emptyState) oldRow.replaceWith(newRow);
-      else messagesEl.appendChild(newRow);
+      if (streamEl?.parentNode === messagesEl) streamEl.replaceWith(newRow);
+      else appendToMessages(newRow);
       typesetMath(newRow);
     }
     if (state.pinnedToBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
   }
   updateChatTokenTotal();
   save();
+  return answer.content;
 }
 
 export function buildAttachmentContent(text, att) {

@@ -1,0 +1,751 @@
+{
+  "list_files": {
+    "effect": "folder",
+    "description": "List files within an approved directory. Pass its project-relative path, or \".\" for the project root if approved. An optional glob filters the returned names.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Subfolder relative to the project root. Leave empty for the whole project.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "pattern": {
+          "type": "string",
+          "description": "Optional glob pattern to filter results, e.g. \"*.log\" or \"src/**/*.ts\". \"*\" matches within a path segment, \"**\" matches across folders.",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    }
+  },
+  "search_in_files": {
+    "effect": "folder",
+    "description": "Search UTF-8 files within an approved directory for literal text. Pass its project-relative path, or \".\" for the project root if approved.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Search term or (if regex=true) regular expression.",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "path": {
+          "type": "string",
+          "description": "Optional: restrict the search to a SUBFOLDER, given as a path relative to the project root (e.g. \"src/utils\") — never an absolute path, \"..\", or the project's own folder name prefixed on top (paths from list_files/search_in_files results are already relative to the root; use them as-is). This must be a FOLDER, never a filename (e.g. \"config.js\" is invalid here) — if you already know which single file to look at, call read_file with that path instead of putting the filename here. Omit `path` entirely to search the whole project.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "regex": {
+          "type": "boolean",
+          "enum": [
+            false
+          ]
+        },
+        "caseSensitive": {
+          "type": "boolean",
+          "description": "true = match case exactly."
+        }
+      },
+      "required": [
+        "query",
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "read_file": {
+    "effect": "read",
+    "description": "Read an approved file. Optional inclusive 1-based line range.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path relative to the project root, e.g. \"src/main.py\"",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "startLine": {
+          "type": "integer",
+          "description": "Optional 1-based first line to include.",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "endLine": {
+          "type": "integer",
+          "description": "Optional 1-based last line to include (inclusive).",
+          "minimum": 1,
+          "maximum": 1000000
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "read_files": {
+    "effect": "read",
+    "description": "Read several approved files.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "description": "Paths relative to the project root.",
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "paths"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "create_file": {
+    "effect": "write",
+    "description": "Creates a new file with content. Fails if the file already exists (use write_file for that).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "content": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 262144
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "write_file": {
+    "effect": "write",
+    "description": "Completely overwrites an existing file with new content, or creates it if it does not exist yet. For a small, targeted change to an otherwise-large file, prefer edit_file instead — it is much cheaper since you don't have to resend the whole file.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "content": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 262144
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "edit_file": {
+    "effect": "edit",
+    "description": "Makes one or more targeted changes to an existing file by replacing exact snippets, instead of resending the entire file like write_file does. Each old_str must match the file's current content exactly, including whitespace, and must occur exactly once — read the file first if you're not sure of the exact text. Prefer this over write_file whenever you're changing only part of a file, especially a large one. For several changes to the SAME file, pass `edits` (applied in order, one call, one confirmation) instead of calling edit_file once per change.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "old_str": {
+          "type": "string",
+          "description": "Exact text to find — must appear exactly once in the file. Omit if using `edits` instead.",
+          "minLength": 1,
+          "maxLength": 262144
+        },
+        "new_str": {
+          "type": "string",
+          "description": "Text to replace it with. Leave empty/omit to delete old_str.",
+          "minLength": 0,
+          "maxLength": 262144
+        },
+        "edits": {
+          "type": "array",
+          "description": "Optional: several {old_str,new_str} pairs to apply to this file in one call instead of old_str/new_str above.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "old_str": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 262144
+              },
+              "new_str": {
+                "type": "string",
+                "minLength": 0,
+                "maxLength": 262144
+              }
+            },
+            "required": [
+              "old_str"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "write_files": {
+    "effect": "write",
+    "description": "Creates or overwrites several files in one call — use this instead of separate write_file/create_file calls whenever a task touches multiple files at once (e.g. scaffolding several new files). Confirmed and executed as a single batch, not one prompt per file.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 0,
+                "maxLength": 1024
+              },
+              "content": {
+                "type": "string",
+                "minLength": 0,
+                "maxLength": 262144
+              },
+              "createOnly": {
+                "type": "boolean",
+                "description": "true = fail instead of overwriting if the file already exists."
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "files"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "delete_file": {
+    "effect": "delete",
+    "description": "Permanently deletes a single file. If you need to delete more than one file, use delete_files instead — it deletes them all in one call and one confirmation.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "delete_files": {
+    "effect": "delete",
+    "description": "Deletes several files in one call instead of one delete_file call per file — use this for any task that removes more than one file (e.g. \"delete all files in this folder\", \"remove these 5 files\").",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "paths"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "move_file": {
+    "effect": "move",
+    "description": "Move one approved regular file between approved write targets. The source must also be readable.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "true = replace an existing file/folder already at the destination."
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "copy_file": {
+    "effect": "copy",
+    "description": "Copy one approved regular file to an approved write target.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "true = replace an existing file/folder already at the destination."
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "copy_files": {
+    "effect": "copy",
+    "description": "Copy several approved regular files to approved write targets.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "to": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "overwrite": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "replace_in_files": {
+    "effect": "edit",
+    "description": "Replace literal text across approved readable and writable files.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "description": "Files to apply the replacement to (get these from search_in_files or list_files).",
+          "minItems": 1,
+          "maxItems": 32
+        },
+        "find": {
+          "type": "string",
+          "description": "Exact text, or (if regex=true) a regular expression, to find.",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "replace": {
+          "type": "string",
+          "description": "Replacement text.",
+          "minLength": 0,
+          "maxLength": 262144
+        },
+        "regex": {
+          "type": "boolean",
+          "enum": [
+            false
+          ]
+        }
+      },
+      "required": [
+        "paths",
+        "find"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "create_directory": {
+    "effect": "mkdir",
+    "description": "Creates a (possibly nested) folder.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "create_directories": {
+    "effect": "mkdir",
+    "description": "Creates several (possibly nested) folders in one call.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "paths"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "delete_directory": {
+    "effect": "rmdir",
+    "description": "Delete an approved directory after reviewing its contents.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "delete_directories": {
+    "effect": "rmdir",
+    "description": "Delete approved directories after reviewing their contents.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "paths"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "todo_write": {
+    "effect": "display",
+    "description": "Creates or updates the visible checklist for the current task. If a planning step supplied a checklist, keep it current as you work: mark a step completed only after its work and any relevant check are done. Add or revise steps when the project requires it. Always pass the FULL current list; each call replaces the list. For a multi-step task without a planning step, call this at the start.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "todos": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string",
+                "description": "Short description of the step.",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "in_progress",
+                  "completed"
+                ],
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "doneWhen": {
+                "type": "string",
+                "description": "Optional completion criterion from the plan; keep it when updating the list.",
+                "minLength": 0,
+                "maxLength": 1024
+              }
+            },
+            "required": [
+              "text",
+              "status"
+            ],
+            "additionalProperties": false
+          },
+          "description": "The FULL, current checklist — replaces whatever was there before.",
+          "minItems": 0,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "todos"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "web_search": {
+    "effect": "web",
+    "description": "Searches the web via the search engine configured in KI Connect and returns title, URL, and short description of the results. Useful for current information, documentation, or library/API research while working on the project.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "fetch_url": {
+    "effect": "web",
+    "description": "Fetches a single webpage and returns its readable text content (e.g. to read a documentation page or search result more closely).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "run_command": {
+    "effect": "shell",
+    "description": "Runs a terminal command in the project folder (e.g. npm install, pytest, ls) and returns stdout/stderr/exit code. Runs with the same permissions as the local server — use sparingly and precisely.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Optional: subfolder relative to the project root in which the command runs.",
+          "minLength": 0,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "git_log": {
+    "effect": "git-wide",
+    "description": "Lists this project's local checkpoint history (newest first) — every automatic git commit made as files were changed. Use this to see what has changed over time, find a specific earlier state to inspect or restore, or figure out which checkpoint a bug was introduced in. Pass `path` to only show checkpoints that touched one specific file (useful to find that file's own history, including checkpoints from before it was later deleted). Each entry has a `hash` (full) and `shortHash` you can pass to git_show_commit, git_file_at, or git_restore.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Optional: only show checkpoints that touched this file (path relative to the project root).",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Optional: max number of checkpoints to return (default 200, capped at 500).",
+          "minimum": 1,
+          "maximum": 500
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "git_show_commit": {
+    "effect": "git-wide",
+    "description": "Shows the details of one checkpoint (commit): its message, date, and exactly which files it added, modified, deleted, or renamed. Use this after git_log to see what a specific checkpoint actually changed before deciding whether to inspect its files (git_file_at) or restore from it (git_restore).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "hash": {
+          "type": "string",
+          "description": "A commit hash from git_log (full or shortHash).",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "hash"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "git_file_at": {
+    "effect": "git-read",
+    "description": "Reads a file's content exactly as it was at a given checkpoint — without changing anything on disk. Use this to inspect an older version of a file (e.g. to compare it with the current one, or to decide whether it's worth restoring) before calling git_restore. Also works for files that have since been deleted, by passing a hash from BEFORE the deletion (e.g. the `restoreHash` from git_list_deleted, or \"<deleteCommitHash>~1\" for the commit right before a file was removed).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "hash": {
+          "type": "string",
+          "description": "A commit hash (full or shortHash), optionally suffixed with \"~1\" etc. to mean \"N commits before this one\".",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "path": {
+          "type": "string",
+          "description": "File path relative to the project root.",
+          "minLength": 0,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "hash",
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "git_list_deleted": {
+    "effect": "git-wide",
+    "description": "Lists files that were deleted at some point in this project's checkpoint history and are still missing now (files that were deleted and later recreated are not included). Each entry includes a ready-to-use `restoreHash` — pass it straight to git_restore (with that file's `path`) to bring the file back. Use this whenever the user asks to recover, undelete, or restore a file whose exact name/path you don't already know.",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "git_restore": {
+    "effect": "git-restore",
+    "description": "Restores content from an earlier checkpoint. This changes files on disk and then attempts to create a new checkpoint; inspect the returned checkpoint status because a Git error can prevent it from being saved. Two modes: pass `paths` to restore only those specific files/folders to their state at `hash` (this also recreates files that were deleted — get the right hash from git_list_deleted or git_log first); omit `paths` to restore the whole project state at `hash`. Whole-project restore removes non-ignored files absent from that checkpoint, but leaves Git-ignored files and nested repositories/linked worktrees in place. Only use whole-project restore when the user actually wants to roll back everything, not just recover one or two files — prefer the `paths` form whenever possible since it is far less destructive.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "hash": {
+          "type": "string",
+          "description": "The checkpoint to restore from (a hash from git_log/git_show_commit/git_list_deleted).",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "description": "Optional: restore only these files/folders instead of the whole project.",
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "hash"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "checkpoint": {
+    "effect": "checkpoint",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  }
+}

@@ -5,7 +5,7 @@ import { _modelGroupsCache, fetchModels, providerStatus, resetEmbedModelPicker, 
 import { toast, onLanguageChange } from '../ui/misc-ui.js';
 import { TOUR_STEPS, nextTourStep } from '../ui/tour.js';
 import { providerReady, chatgptRequest, clearProviderPdfConsent, setChatgptMessage, chatgptToast, createChatgptError } from './chatgpt-auth.js';
-import { onSessionLock } from '../auth/accounts.js';
+import { onSessionLock, onSessionRekey } from '../auth/accounts.js';
 import { activeRuns } from '../chat/chat-send.js';
 
 export const PROVIDER_TYPES = {
@@ -103,7 +103,7 @@ export function _isLanConfirmedUrl(url) {
   } catch { return false; }
 }
 
-export function proxyUrl(url, allowProviderEditorUrl = false, lanConfirmed = false) {
+export function proxyUrl(url, allowProviderEditorUrl = false, lanConfirmed = false, requireProxy = false) {
   if (/^\/chatgpt\/[A-Za-z0-9_-]+\/(?:models|chat\/completions)$/.test(url)) return url;
   // A provider being created isn't in `providers` yet, so the allow-list
   // can't know its host; this lets "discover/test" validate before saving.
@@ -111,7 +111,7 @@ export function proxyUrl(url, allowProviderEditorUrl = false, lanConfirmed = fal
     try { return /^https?:$/i.test(new URL(url).protocol); } catch { return false; }
   })();
   if (!isSafeApiUrl(url) && !validEditorUrl) { console.error('[Security] Blocked:', url); throw new Error(t('js.apiDomainBlocked')); }
-  if (!USE_PROXY) return url;
+  if (!USE_PROXY && !requireProxy) return url;
   let out = '/proxy/' + url;
   // Marker lives on the *outer* proxy request's query string, not on the
   // upstream target URL - the proxy strips it again before forwarding
@@ -441,6 +441,7 @@ export async function deleteProvider(id) {
 
 let chatgptPollTimer = null;
 let chatgptPollGeneration = 0;
+let chatgptAttempt = null;
 let chatgptCatalogReport = null;
 
 function renderChatgptCatalogReport() {
@@ -472,8 +473,15 @@ function stopChatgptPolling() {
   chatgptPollGeneration++;
   if (chatgptPollTimer) clearTimeout(chatgptPollTimer);
   chatgptPollTimer = null;
+  if (chatgptAttempt) {
+    const { id, attempt } = chatgptAttempt;
+    chatgptAttempt = null;
+    chatgptRequest(id, 'cancel', 'POST', attempt).catch(() => {});
+    document.getElementById('pvChatgptStatus')?.querySelector('a')?.remove();
+  }
 }
 onSessionLock(stopChatgptPolling);
+onSessionRekey(stopChatgptPolling);
 
 function abortChatgptRuns(id) {
   clearProviderPdfConsent(id);
@@ -507,11 +515,18 @@ async function loginChatgpt() {
     const generation = chatgptPollGeneration;
     setChatgptMessage(status, 'chatgpt.preparing');
     const data = await chatgptRequest(id, 'login', 'POST');
-    if (generation !== chatgptPollGeneration) return;
     const url = new URL(data.url);
-    if (url.origin !== 'https://auth.openai.com' || url.pathname !== '/api/accounts/authorize') {
+    const attempt = url.searchParams.get('state');
+    if (generation !== chatgptPollGeneration) {
+      if (attempt) chatgptRequest(id, 'cancel', 'POST', attempt).catch(() => {});
+      return;
+    }
+    if (url.origin !== 'https://auth.openai.com' || url.pathname !== '/api/accounts/authorize' ||
+        !attempt || url.username || url.password || url.hash ||
+        ['access_token', 'refresh_token', 'id_token', 'id_token_hint'].some(key => url.searchParams.has(key))) {
       throw createChatgptError('chatgpt.loginUrl');
     }
+    chatgptAttempt = { id, attempt };
     // Open only a real authorization URL. Keep a clickable fallback because
     // browsers may block a new tab after asynchronous preparation.
     const link = document.createElement('a');
@@ -526,10 +541,11 @@ async function loginChatgpt() {
     const deadline = Date.now() + 600000;
     async function poll() {
       if (generation !== chatgptPollGeneration) return;
-      if (Date.now() > deadline) { setChatgptMessage(status, 'chatgpt.expired'); return; }
+      if (Date.now() > deadline) { stopChatgptPolling(); setChatgptMessage(status, 'chatgpt.expired'); return; }
       try {
         const result = await chatgptRequest(id, 'status');
         if (generation !== chatgptPollGeneration) return;
+        if (!result.pending) chatgptAttempt = null;
         if (result.error) { setChatgptMessage(status, result.error); return; }
         if (!result.pending && result.connection?.connected && result.connection.plan_enabled) {
           const provider = state.providers.find(p => p.id === id);
@@ -543,7 +559,12 @@ async function loginChatgpt() {
           return;
         }
         if (!result.pending) { setChatgptMessage(status, 'chatgpt.ended'); return; }
-      } catch (error) { setChatgptMessage(status, error); return; }
+      } catch (error) {
+        if (generation !== chatgptPollGeneration) return;
+        stopChatgptPolling();
+        setChatgptMessage(status, error);
+        return;
+      }
       chatgptPollTimer = setTimeout(poll, 1500);
     }
     chatgptPollTimer = setTimeout(poll, 1000);

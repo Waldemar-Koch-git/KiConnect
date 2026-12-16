@@ -1,4 +1,5 @@
 import { applySessionDuration, changeAccountName, changeLoginPassword, deleteAccount, doLogin, doSetupPassword, forgotPassword, getAccount, loadSessionSettings, logoutNow, renderAccountGrid, renderNewAccountColorRow, resetSessionNow, startSessionCountdown, updatePwdStrength, verifyAccountPassword } from '../auth/accounts.js';
+import { providerReady } from '../providers/chatgpt-auth.js';
 import { load, save } from '../auth/storage.js';
 import { clearAttachments, handleDrop, handleEditFileAttach, handleEditImageAttach, handleFileAttach, handleImageAttach, handlePaste } from '../chat/chat-attachments.js';
 import { handleExternalLinkClick, renderMessages, wireCodeCopyButtons } from '../chat/chat-render.js';
@@ -8,7 +9,7 @@ import { applyTranslations, t, tf, toggleLangDropdown } from './i18n.js';
 import { state } from './state.js';
 import { applyTheme } from './theme.js';
 import { cancelProviderEditor, openProviderPanel, saveProviderEditor, selectProviderType, startNewProvider, updateAudioProviderKeyUI } from '../providers/provider-crud.js';
-import { fetchModels, isAdaptiveThinkingModel, loadEmbeddingModelCandidates, onEmbedModelSelectChange, openModelMaxPanel, resetAllModelMax, splitModelId, testEmbeddingModel, toggleThinking, updatePeMaxTokensUI, updateThinkingIntensityUI, usesTokenBudget } from '../providers/provider-models.js';
+import { bindThinkingMenu, fetchModels, loadEmbeddingModelCandidates, onEmbedModelSelectChange, openModelMaxPanel, resetAllModelMax, testEmbeddingModel, updatePeMaxTokensUI, updateThinkingIntensityUI } from '../providers/provider-models.js';
 import { applyChatWidth, closePrintSingleOverlay, copyFullChat, openSettings, openTuningPanel, printFullChat, printSingleBubble, resetMathJaxSettings, scheduleTuningSave, setMaxImageStorageBytes, syncSettingsPanel, toast } from '../ui/misc-ui.js';
 import { activeProfile, cancelProfileEditor, newProfileFolder, openProfilePanel, saveProfileEditor, setProfilesEnabled, startNewProfile, syncProfilesEnabledUI, updateProfileBadge } from '../ui/profiles.js';
 import { endGuidedIntro, nextTourStep, positionTourCard, prevTourStep, shouldAutoStartGuidedIntro, startGuidedIntro } from '../ui/tour.js';
@@ -130,7 +131,7 @@ export function setupEventListeners(){
     if (!confirm(tf('account.deleteConfirm', { name: acc?.name || '' }))) return;
     const box = document.getElementById('deleteAccountConfirm');
     const pwInput = document.getElementById('deleteAccountPwdInput');
-    if (!box || !pwInput) { await deleteAccount(state._activeAccountId); logoutNow(); return; }
+    if (!box || !pwInput) { if (await deleteAccount(state._activeAccountId)) logoutNow(); return; }
     box.style.display = '';
     pwInput.value = '';
     pwInput.focus();
@@ -155,8 +156,7 @@ export function setupEventListeners(){
     const box = document.getElementById('deleteAccountConfirm');
     if (box) box.style.display = 'none';
     if (pwInput) pwInput.value = '';
-    await deleteAccount(state._activeAccountId);
-    logoutNow();
+    if (await deleteAccount(state._activeAccountId)) logoutNow();
   }
   document.getElementById('deleteAccountConfirmBtn')?.addEventListener('click', _confirmDeleteAccount);
   document.getElementById('deleteAccountPwdInput')?.addEventListener('keydown', e => {
@@ -254,17 +254,14 @@ export function setupEventListeners(){
   });
   _bindAudioApiKeyInput('sttApiKey', 'sttProviderSelect', 'groq');
 
-  // Thinking Toggle
-  document.getElementById('thinkingToggle').addEventListener('click', toggleThinking);
+  // Model-specific reasoning preference
+  bindThinkingMenu();
+  document.getElementById('thinkingToggle').addEventListener('pointerenter', e => {
+    const observed = document.getElementById('thinkingObserved');
+    e.currentTarget.title = [t('thinking.serverHint'), observed.hidden ? '' : observed.title].filter(Boolean).join('\n');
+  });
   document.getElementById('thinkingIntensitySlider').addEventListener('input', e=>{
-    const{modelId}=splitModelId(state.config.model);
-    // Legacy Claude 3.7 uses a token-budget slider; adaptive Claude 4+ and all other
-    // thinking models use a 3-step effort slider writing to thinkingIntensity.
-    if(usesTokenBudget(modelId) && !isAdaptiveThinkingModel(modelId)){
-      state.config.thinkingBudget=parseInt(e.target.value);
-    } else {
-      state.config.thinkingIntensity=parseInt(e.target.value);
-    }
+    state.config.thinkingBudget = Number(e.target.value);
     updateThinkingIntensityUI(); save();
   });
 
@@ -448,14 +445,6 @@ export async function bootApp() {
   loadSessionSettings();
   if (state.config.chatMaxWidth) applyChatWidth(state.config.chatMaxWidth);
   applyTheme(localStorage.getItem('kic_theme') || 'dark');
-  if (state.config.thinkingEnabled) {
-    document.getElementById('thinkingToggle')?.classList.add('active');
-    document.getElementById('thinkingIntensity')?.classList.add('visible');
-  }
-  if (state.config.thinkingIntensity) {
-    const slider = document.getElementById('thinkingIntensitySlider');
-    if (slider) slider.value = state.config.thinkingIntensity;
-  }
   if (!state.folders.length) { state.folders.push({ id:'default', name:'Default', collapsed:false }); save(); }
   if (!state.chats.length) { newChat(); }
   else {
@@ -467,7 +456,7 @@ export async function bootApp() {
     renderSidebar();
     renderMessages(currentChat()?.messages || []);
   }
-  if (state.providers.length && state.providers.some(p => p.apiKey)) fetchModels();
+  if (state.providers.some(providerReady)) fetchModels();
   else openProviderPanel();
   startSessionCountdown();
   if (shouldAutoStartGuidedIntro()) {

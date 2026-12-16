@@ -1,0 +1,30 @@
+{
+  "name": "ask_user_questions",
+  "description": "Display questions with clickable choices and wait for the user's next message. Use for interactive quizzes, practice exercises, explicit requests for clickable questions, and decisions needed to continue. Give choices by default in quizzes; omit them for free-form answers. Include each question and its options only in this call. Put any introduction or formula in normal assistant text. Do not combine this call with actions that depend on the answer.",
+  "parameters": {
+    "type": "object",
+    "required": ["questions"],
+    "additionalProperties": false,
+    "properties": {
+      "questions": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "required": ["question"],
+          "additionalProperties": false,
+          "properties": {
+            "question": { "type": "string", "minLength": 1, "maxLength": 400 },
+            "options": {
+              "type": "array",
+              "description": "Short, distinct choices without numbers or letters. Omit for a free-form question.",
+              "maxItems": 6,
+              "items": { "type": "string", "minLength": 1, "maxLength": 240 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

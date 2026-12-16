@@ -649,7 +649,9 @@ import { onLanguageChange, toast as hostToast } from './ui/misc-ui.js';
         await refreshKbList();
       } catch (e) { showToast(tf('kb.deleteFailed', { e: e.message || e })); }
     });
-    actions.appendChild(addFilesBtn); actions.appendChild(sourcesBtn); actions.appendChild(settingsBtn); actions.appendChild(reindexBtn); actions.appendChild(exportBtn); actions.appendChild(delBtn);
+    actions.append(addFilesBtn, sourcesBtn, settingsBtn);
+    if (kb.sourceType !== 'import') actions.appendChild(reindexBtn);
+    actions.append(exportBtn, delBtn);
     row.appendChild(actions);
 
     return row;
@@ -1170,7 +1172,7 @@ import { onLanguageChange, toast as hostToast } from './ui/misc-ui.js';
     const settings = kb.settings || {};
     const emb = settings.embedding || {};
     document.getElementById('kbEditChunkTokens').value = settings.chunkTokens || 512;
-    document.getElementById('kbEditChunkOverlap').value = settings.chunkOverlap || 64;
+    document.getElementById('kbEditChunkOverlap').value = settings.chunkOverlap ?? 64;
     document.getElementById('kbEditTopK').value = settings.topK || 8;
     document.getElementById('kbEditReranker').checked = !!settings.reranker;
     // Pre-select the matching configured provider if the stored baseUrl+model

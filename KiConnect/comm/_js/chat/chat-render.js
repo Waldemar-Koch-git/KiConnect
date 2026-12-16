@@ -1,3 +1,5 @@
+import { renderThinkingBlock, splitThinking } from './thinking-block.js';
+import { recoverMessageClarification } from './clarification.js';
 import { toggleCodeBlockCollapse } from '../auth/accounts.js';
 import { save } from '../auth/storage.js';
 import { renderEditFileChips } from './chat-attachments.js';
@@ -5,7 +7,7 @@ import { _buildBattleTileGridRow, _buildLiveRunBubble, activeRuns, regenerate, s
 import { currentChat, getActivePath, renderSidebar } from './chat-sidebar.js';
 import { escHtml } from '../core/html-utils.js';
 import { retranslateCodeBlockButtons, retranslateChatgptErrors, t, tf } from '../core/i18n.js';
-import { state } from '../core/state.js';
+import { focusedAgentProject, state } from '../core/state.js';
 import { buildKbSourcesRow } from '../db.js';
 import { splitModelId } from '../providers/provider-models.js';
 import { copyBubble, copyBubbleFormatted, copyCodeFromBtn, fragmentToClipboardHtml, fragmentToClipboardText, mathmlForClipboard, openPrintSingleOverlay, toast } from '../ui/misc-ui.js';
@@ -68,7 +70,7 @@ export function renderMessages(messages, limitCount) {
   if (!path.length && !liveRuns.length) {
     Array.from(container.children).forEach(el => { if(el!==empty) el.remove(); });
     if (empty) empty.style.display = '';
-    syncComposerStreamingUI();
+    syncComposerStreamingUI(null);
     return;
   }
   if (empty) empty.style.display = 'none';
@@ -84,10 +86,16 @@ export function renderMessages(messages, limitCount) {
   updateChatTokenTotal();
   // Reflects whichever chat this render just put on screen, not "is
   // anything streaming anywhere".
-  syncComposerStreamingUI();
+  syncComposerStreamingUI(path.at(-1) || null);
 }
 
+// Agent previews belong to the unlocked session only. Rebuild the display
+// from its trace when a chat is revisited, without persisting file contents.
+var agentTraceRenderer;
+export function registerAgentTraceRenderer(render) { agentTraceRenderer = render; }
+
 export function buildMsgEl(msg, idx) {
+  if (msg.role === 'assistant') recoverMessageClarification(msg);
   // Battle-Modus: a sendBattleMessage() message renders as a side-by-side
   // tile grid until a winner is chosen (msg._winnerChosen), then falls
   // through to the normal single-bubble sibling-nav path.
@@ -130,18 +138,22 @@ export function buildMsgEl(msg, idx) {
   // User messages: text parts only, then file chips — files (text-file,
   // pdf, images) are never expanded inline in the bubble.
   let contentHtml = '';
-  if (typeof msg.content === 'string') {
-    contentHtml = formatText(msg.content);
+  const projectContent = !!(msg._agentProtected || msg._agentSteps || focusedAgentProject());
+  const answer = !isUser && !msg._thinking ? splitThinking(msg.content) : msg;
+  if (!isUser && msg._agentProtected && Array.isArray(msg._agentSteps) && agentTraceRenderer) {
+    contentHtml = agentTraceRenderer(msg._agentSteps);
+  } else if (typeof msg.content === 'string') {
+    contentHtml = formatText(answer.content, projectContent);
   } else if (Array.isArray(msg.content)) {
     msg.content.forEach(part => {
       if (part._webSearch || part._kbAugment) return;
       if (part.type === 'text') {
         // Skip file-content blocks (they start with the file marker)
         const isFContent = part.text && part.text.startsWith('--- ');
-        if (!isFContent) contentHtml += formatText(part.text);
+        if (!isFContent) contentHtml += formatText(part.text, projectContent);
       } else if (part.type === 'image_url') {
         const url = part.image_url?.url || '';
-        if (url.startsWith('data:image/') || url.startsWith('http')) {
+        if (url.startsWith('data:image/') || (!projectContent && url.startsWith('http'))) {
           // Append text so far, then the image
           if (contentHtml) { bubble.innerHTML = contentHtml; contentHtml = ''; }
           const img = document.createElement('img');
@@ -155,6 +167,7 @@ export function buildMsgEl(msg, idx) {
     });
   }
   if (contentHtml) bubble.innerHTML = (bubble.innerHTML || '') + contentHtml;
+  if (!isUser) renderThinkingBlock(bubble, msg._siblings?.[msg._siblingIdx] || msg, answer._thinking, tf);
 
   // File chips — always shown for _files list (stored file names)
   if (msg._files && msg._files.length) {
@@ -193,6 +206,7 @@ export function buildMsgEl(msg, idx) {
 
 export function _buildBubbleChrome(row, wrap, bubble, msg, idx) {
   const isUser = msg.role === 'user';
+  if (msg._agentProtected) row.dataset.projectContent = '';
 
   // sibling navigator (< 1/3 >) for AI messages with variants
   if (!isUser && msg._siblings && msg._siblings.length > 1) {
@@ -328,6 +342,7 @@ export function buildNoteSection(msg) {
   const notePrint = document.createElement('div');
   notePrint.className = 'note-print';
   notePrint.dataset.label = t('js.noteLabel');
+  const projectContent = !!(msg._agentProtected || msg._agentSteps || focusedAgentProject());
 
   noteBox.appendChild(noteHeader);
   noteBox.appendChild(noteTextarea);
@@ -355,7 +370,7 @@ export function buildNoteSection(msg) {
   function showPreview() {
     const hasNote = !!(msg._note && msg._note.trim());
     if (!hasNote) { showEdit(); return; }
-    notePreview.innerHTML = formatText(msg._note);
+    notePreview.innerHTML = formatText(msg._note, projectContent);
     notePreview.style.display = 'block';
     noteTextarea.style.display = 'none';
     typesetMath(notePreview);
@@ -370,7 +385,7 @@ export function buildNoteSection(msg) {
 
   function refreshPrintCopy() {
     const hasNote = !!(msg._note && msg._note.trim());
-    notePrint.innerHTML = hasNote ? formatText(msg._note) : '';
+    notePrint.innerHTML = hasNote ? formatText(msg._note, projectContent) : '';
   }
 
   function setOpen(open) {
@@ -533,12 +548,7 @@ export function deleteBubble(idx) {
     // Clamp _siblingIdx so it stays in range
     msg._siblingIdx = Math.min(activeIdx, msg._siblings.length - 1);
     // Sync live fields from the newly active variant
-    const active = msg._siblings[msg._siblingIdx];
-    msg.content   = active.content;
-    msg._model    = active._model;
-    msg._usage    = active._usage;
-    msg._note     = active._note;
-    msg._noteOpen = active._noteOpen;
+    applySiblingVariant(msg, msg._siblings[msg._siblingIdx]);
     save(); renderMessages(chat.messages);
     return;
   }
@@ -674,6 +684,9 @@ export function confirmEditBubble() {
   });
 
   msg.content = newContent.length === 1 && newContent[0].type === 'text' ? newContent[0].text : newContent;
+  delete msg._clarification;
+  if (msg._siblings?.[msg._siblingIdx]) delete msg._siblings[msg._siblingIdx]._clarification;
+  if (msg._agentProtected || focusedAgentProject()) msg._agentTask = newText;
   if (newFileNames.length) msg._files = newFileNames; else delete msg._files;
   state._editAttachments = []; state._editMsgIdx = null;
   save(); renderMessages(chat.messages);
@@ -684,7 +697,11 @@ export function confirmEditBubble() {
 // chooseBattleWinner() (chat-send.js): rerunFromUserMsg's context-building
 // reads msg directly, not msg._siblings, so msg must mirror the active variant.
 export function applySiblingVariant(msg, variant) {
+  recoverMessageClarification(variant);
   msg.content   = variant.content;
+  msg._clarification = variant._clarification;
+  msg._incomplete = variant._incomplete;
+  msg._thinking = variant._thinking;
   msg._model    = variant._model;
   msg._usage    = variant._usage;
   msg._note     = variant._note;
@@ -733,6 +750,7 @@ export function appendToMessages(el) {
   const c=document.getElementById('messages');
   const total=c.querySelector('#chatTokenTotal');
   if(total){c.insertBefore(el,total);}else{c.appendChild(el);}
+  if (el.classList.contains('user')) syncComposerStreamingUI(null);
 }
 
 export function appendEmptyAI(modelOverride, runId) {
@@ -868,7 +886,7 @@ export function ensureDompurifyNoopenerHook() {
   state._dompurifyNoopenerHookInstalled = true;
 }
 
-export function formatText(raw) {
+export function formatText(raw, projectContent = false) {
   if (!raw) return '';
   const blocks = [];
   // Placeholder: plain alnum sentinel (NOT HTML), since an HTML-comment
@@ -884,9 +902,11 @@ export function formatText(raw) {
   // backticks, closed/unclosed) — they differ only in which regex matched.
   function pushCodeBlock(lang, code) {
     const i = blocks.length;
-    const b64 = toBase64Utf8(code.replace(/\n$/, ''));
+    const b64 = toBase64Utf8(code);
     const ll = escHtml((lang || '').trim() || 'code');
-    blocks.push(`<div class="code-block"><div class="code-block-header"><span class="code-lang">${ll}</span><button class="code-collapse-btn" type="button" title="${escHtml(t('js.codeCollapse'))}" aria-label="Collapse code block">▼</button><button class="code-copy-btn" data-b64="${escHtml(b64)}">${escHtml(t('js.codeCopy'))}</button></div><div class="code-block-body"><pre><code>${escHtml(code.replace(/\n$/, ''))}</code></pre></div></div>`);
+    const questionBlock = ll.toLowerCase() === 'kic-questions' ? ' code-clarification' : '';
+    const lines = code.split('\n').map(line => `<span class="code-line">${escHtml(line)}</span>`).join('\n');
+    blocks.push(`<div class="code-block${questionBlock}"><div class="code-block-header"><span class="code-lang">${ll}</span><button class="code-collapse-btn" type="button" title="${escHtml(t('js.codeCollapse'))}" aria-label="Collapse code block">▼</button><button class="code-copy-btn" data-b64="${escHtml(b64)}">${escHtml(t('js.codeCopy'))}</button></div><div class="code-block-body"><pre class="numbered-code"><code>${lines}</code></pre></div></div>`);
     return i;
   }
 
@@ -894,6 +914,7 @@ export function formatText(raw) {
   // fenced code block — fences nested in list items/blockquotes are
   // indented to match their container, which isn't part of the code itself.
   function _stripFenceIndent(code, indent) {
+    code = code.replace(/\n$/, '');
     if (!indent) return code;
     const re = new RegExp('^' + indent.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     return code.split('\n').map(line => line.replace(re, '')).join('\n');
@@ -1012,14 +1033,11 @@ export function formatText(raw) {
   if (typeof marked !== 'undefined') {
     // Custom renderer for code blocks (in case marked does encounter one)
     const renderer = new marked.Renderer();
+    if (projectContent) renderer.image = token => escHtml(token.text || '');
     renderer.code = function(token) {
       const text = (token && typeof token === 'object') ? (token.text || '') : String(token || '');
       const lang = (token && typeof token === 'object') ? (token.lang || 'code') : 'code';
-      const i = blocks.length;
-      const b64 = toBase64Utf8(text);
-      const ll = escHtml(lang || 'code');
-      blocks.push(`<div class="code-block"><div class="code-block-header"><span class="code-lang">${ll}</span><button class="code-collapse-btn" type="button" title="${escHtml(t('js.codeCollapse'))}" aria-label="Collapse code block">▾</button><button class="code-copy-btn" data-b64="${escHtml(b64)}">${escHtml(t('js.codeCopy'))}</button></div><div class="code-block-body"><pre><code>${escHtml(text)}</code></pre></div></div>`);
-      return PH(i);
+      return PH(pushCodeBlock(lang, text));
     };
     try {
       s = marked.parse(s, { renderer, gfm: true, breaks: false });
@@ -1054,8 +1072,10 @@ export function formatText(raw) {
                      'abbr','cite','kbd','details','summary','blockquote','input','img'],
       ALLOWED_ATTR: ['style','class','href','target','rel','title','data-b64','data-latex','data-chatgpt-error',
                      'type','checked','disabled','src','alt','loading','start','open'],
+      FORBID_TAGS: projectContent ? ['img'] : [],
       FORBID_ATTR:  ['onerror','onload','onmouseover','onfocus','onblur','onclick',
-                     'onmouseout','onkeydown','onkeyup','onkeypress','onchange','oninput'],
+                     'onmouseout','onkeydown','onkeyup','onkeypress','onchange','oninput',
+                     ...(projectContent ? ['style', 'src'] : [])],
       ALLOW_DATA_ATTR: false,
       FORCE_BODY: false,
     });
@@ -1063,7 +1083,7 @@ export function formatText(raw) {
     console.warn('[KIC] DOMPurify not loaded - HTML strip fallback');
     /* DOMPurify fallback - strip unknown tags */ s = s.replace(/<[^>]+>/g, '');
   }
-  return s;
+  return projectContent ? `<div class="mathjax_ignore">${s}</div>` : s;
 }
 
 export function wireCodeCopyButtons(container) {

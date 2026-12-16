@@ -9,6 +9,7 @@ import time
 import sys
 import threading
 import contextlib
+import tempfile
 import webbrowser
 import shutil
 import signal
@@ -24,7 +25,7 @@ except ImportError:
 
 port = 5000
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder=None)
 
 # Directories
 STATIC_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
@@ -57,6 +58,14 @@ _store_lock = threading.RLock()
 # "1718000000000_ab3f7". key: config, providers, profiles, folders, chats, ...
 _SAFE_ID_RE  = re.compile(r'^[A-Za-z0-9_\-]{1,128}$')
 _SAFE_KEY_RE = re.compile(r'^[A-Za-z0-9_\-]{1,64}$')
+# Only the browser-owned sections saved by _js/auth/storage.js. Server
+# registries share the directory but are accessed via _key_path internally.
+_STORE_KEYS = frozenset({
+    'config', 'providers', 'profiles', 'profileFolders', 'folders', 'chats',
+    'current_chat', 'sidebar_w', 'sidebar_collapsed',
+})
+_REGISTRIES = {'agent_projects': 'projects', 'kb_registry': 'knowledgeBases',
+               'chatgpt_connections': 'connections'}
 
 def _valid_id(v):  return bool(_SAFE_ID_RE.match(v or ''))
 def _valid_key(v): return bool(_SAFE_KEY_RE.match(v or ''))
@@ -109,7 +118,7 @@ def store_registry():
         return Response('', 204, headers={**CORS_HEADERS, **SECURITY_HEADERS})
     rpath = _registry_path()
 
-    if request.method == 'GET':
+    if request.method in ('GET', 'HEAD'):
         with _store_lock:
             if not os.path.isfile(rpath):
                 return Response('[]', 200, content_type='application/json')
@@ -140,19 +149,22 @@ def store_list(account_id):
         return Response('{"error":"Invalid account ID."}', 400, content_type='application/json')
 
     if request.method == 'DELETE':
-        # Removes the account's entire directory in one go, so no empty
-        # leftover folder remains after deletion (individual /store/<id>/<key>
-        # DELETE calls only ever removed files, never the directory).
+        # A directory delete must not bypass the per-key registry boundary.
         with _store_lock:
+            if any(os.path.exists(os.path.join(adir, name + '.json')) for name in _REGISTRIES):
+                sess = _agent_session_or_401()
+                if not sess or sess['accountId'] != account_id:
+                    return _agent_error('Unlock this account before deleting it.', 401)
             if os.path.isdir(adir):
-                shutil.rmtree(adir, ignore_errors=True)
+                shutil.rmtree(adir)
+            _invalidate_account_sessions(account_id)
         return Response('{"ok":true}', 200, content_type='application/json')
 
     with _store_lock:
         if not os.path.isdir(adir):
             return Response('[]', 200, content_type='application/json')
         keys = [f[:-5] for f in os.listdir(adir)
-                if f.endswith('.json') and _valid_key(f[:-5])]
+                if f.endswith('.json') and f[:-5] in _STORE_KEYS]
     return Response(json.dumps(keys), 200, content_type='application/json')
 
 
@@ -161,11 +173,13 @@ def store_list(account_id):
 def store_key(account_id, key):
     if request.method == 'OPTIONS':
         return Response('', 204, headers={**CORS_HEADERS, **SECURITY_HEADERS})
+    if key not in _STORE_KEYS:
+        abort(404)
     fpath = _key_path(account_id, key)
     if not fpath:
         return Response('{"error":"Invalid ID or key."}', 400, content_type='application/json')
 
-    if request.method == 'GET':
+    if request.method in ('GET', 'HEAD'):
         with _store_lock:
             if not os.path.isfile(fpath):
                 return Response('null', 200, content_type='application/json')
@@ -239,7 +253,21 @@ _AGENT_NOTES_REF = 'agent-notes'
 # in-memory dict keyed by a random session token - never persisted.
 _agent_sessions = {}          # token(str) -> {'accountId': str, 'key': bytes, 'ts': float}
 _AGENT_SESSION_TTL = 24 * 3600
-_agent_session_lock = threading.Lock()
+# Rotate keys, invalidate sessions and cancel pending sign-ins atomically
+# with respect to registry reads/writes. The store lock is re-entrant.
+_agent_session_lock = _store_lock
+
+def _drop_session(token):
+    sess = _agent_sessions.pop(token, None)
+    if sess:
+        sess['retired'] = True
+        sess.pop('runs', None)
+        _cancel_chatgpt_session(token)
+
+def _invalidate_account_sessions(account_id):
+    for token, sess in list(_agent_sessions.items()):
+        if os.path.normcase(sess['accountId']) == os.path.normcase(account_id):
+            _drop_session(token)
 
 def _agent_session_or_401():
     """Look up the caller's agent session from the X-Agent-Session header.
@@ -250,7 +278,7 @@ def _agent_session_or_401():
         if not sess:
             return None
         if time.time() - sess['ts'] > _AGENT_SESSION_TTL:
-            _agent_sessions.pop(token, None)
+            _drop_session(token)
             return None
         sess['ts'] = time.time()  # sliding expiry on activity
         return sess
@@ -279,24 +307,23 @@ def _load_encrypted_registry(sess, storage_key, list_field):
     with _store_lock:
         with open(fpath, 'r', encoding='utf-8') as f:
             raw = f.read()
-    try:
-        blob = json.loads(raw) if raw else None
-    except ValueError:
-        blob = None
-    if not blob:
-        return dict(default)
+    # An unreadable registry is not an empty account. Never overwrite it
+    # during unlock or password change.
+    blob = json.loads(raw)
     data = _agent_decrypt(sess['key'], blob)
     if not isinstance(data.get(list_field), list):
-        data[list_field] = []
+        raise ValueError('Invalid registry')
     return data
 
 def _save_encrypted_registry(sess, storage_key, data):
     fpath = _key_path(sess['accountId'], storage_key)
     if not fpath:
         return
-    os.makedirs(os.path.dirname(fpath), exist_ok=True)
     blob = _agent_encrypt(sess['key'], data)
     with _store_lock:
+        if sess.get('retired'):
+            abort(401)
+        os.makedirs(os.path.dirname(fpath), exist_ok=True)
         _atomic_write(fpath, json.dumps(blob).encode('utf-8'))
 
 def _load_agent_registry(sess):
@@ -337,7 +364,7 @@ def _project_root_for_id(pid, sess):
         return None
     return target
 
-def _safe_rel_path(project_dir, rel_path):
+def _safe_rel_path(project_dir, rel_path, *, check_ancestors=False):
     """Resolve+confine a path inside a project dir. Rejects '..', absolute
     paths, null bytes, blocked filenames, any symlink escape, and paths
     addressing .git metadata directories or pointer files anywhere below the
@@ -346,7 +373,7 @@ def _safe_rel_path(project_dir, rel_path):
     nested repositories. A written .git/config with core.fsmonitor,
     core.pager, or hooksPath could run code during a later Git operation.
     This does not constrain the separately opted-in arbitrary shell runner."""
-    if rel_path is None:
+    if not isinstance(rel_path, str) or rel_path.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', rel_path):
         return None
     rel_path = rel_path.replace('\\', '/').strip('/')
     if not rel_path or '\x00' in rel_path or '..' in rel_path.split('/'):
@@ -354,8 +381,9 @@ def _safe_rel_path(project_dir, rel_path):
     segments = rel_path.split('/')
     if any(_is_git_component(segment) for segment in segments):
         return None
-    basename = os.path.basename(rel_path).lower()
-    if basename in AGENT_BLOCKED_NAMES or any(basename.endswith(s) for s in AGENT_BLOCKED_SUFFIXES):
+    protected_parts = segments if check_ancestors else [segments[-1]]
+    if any(part.lower() in AGENT_BLOCKED_NAMES or part.lower().endswith(AGENT_BLOCKED_SUFFIXES)
+           for part in protected_parts):
         return None
     full = os.path.realpath(os.path.join(project_dir, rel_path))
     try:
@@ -397,6 +425,13 @@ def _agent_authed(fn):
     def wrapper(*args, **kwargs):
         sess, err = _require_unlocked_session(_agent_error)
         if err: return err
+        # Model calls have a separate, capability-checked dispatcher.
+        # Require positive manual context on the pre-existing action routes.
+        if request.path.startswith(('/agent/git/', '/agent/file/', '/agent/dir/', '/agent/search/',
+                                    '/agent/tree/', '/agent/move/', '/agent/copy/', '/agent/exec/',
+                                    '/agent/checkpoint/')) and (request.headers.get('X-Agent-Context') != 'manual' or
+                                                               request.headers.get('X-Agent-Run') is not None):
+            return _agent_error('Manual action context required.', 403)
         return fn(sess, *args, **kwargs)
     return wrapper
 
@@ -420,13 +455,14 @@ def agent_session_unlock():
     except Exception:
         return _agent_error('Invalid key.', 400)
     sess = {'accountId': account_id, 'key': key_bytes, 'ts': time.time()}
-    try:
-        data = _load_agent_registry(sess)
-    except Exception:
-        # Wrong key for existing ciphertext (e.g. password/account mismatch)
-        return _agent_error('Could not unlock project registry.', 400)
     token = os.urandom(24).hex()
     with _agent_session_lock:
+        try:
+            data = _load_agent_registry(sess)
+            _load_kb_registry(sess)
+            _load_encrypted_registry(sess, 'chatgpt_connections', 'connections')
+        except Exception:
+            return _agent_error('Could not unlock account registries.', 400)
         _agent_sessions[token] = sess
     return _agent_ok({'token': token, 'projects': data['projects']})
 
@@ -447,16 +483,16 @@ def agent_session_rekey(old_sess):
             raise ValueError('bad key length')
     except Exception:
         return _agent_error('Invalid key.', 400)
-    with _store_lock:
-        registry = _load_agent_registry(old_sess)
-        chatgpt = _load_encrypted_registry(old_sess, 'chatgpt_connections', 'connections')
-        new_sess = {'accountId': old_sess['accountId'], 'key': new_key_bytes, 'ts': time.time()}
-        _save_agent_registry(new_sess, registry)
-        _save_encrypted_registry(new_sess, 'chatgpt_connections', chatgpt)
-    old_token = request.headers.get('X-Agent-Session', '')
     new_token = os.urandom(24).hex()
-    with _agent_session_lock:
-        _agent_sessions.pop(old_token, None)
+    with _store_lock:
+        if old_sess.get('retired'):
+            return _agent_error('Session expired.', 401)
+        new_sess = {'accountId': old_sess['accountId'], 'key': new_key_bytes, 'ts': time.time()}
+        try:
+            registry = _rekey_registries(old_sess, new_sess)
+        except Exception:
+            return _agent_error('Could not re-encrypt account data.', 409)
+        _invalidate_account_sessions(old_sess['accountId'])
         _agent_sessions[new_token] = new_sess
     return _agent_ok({'token': new_token, 'projects': registry['projects']})
 
@@ -467,7 +503,7 @@ def agent_session_lock():
         return Response('', 204, headers={**CORS_HEADERS, **SECURITY_HEADERS})
     token = request.headers.get('X-Agent-Session', '')
     with _agent_session_lock:
-        _agent_sessions.pop(token, None)
+        _drop_session(token)
     return _agent_ok()
 
 # /agent/browse - list real OS folders, for the project folder picker
@@ -690,6 +726,8 @@ def agent_set_checkpoints(sess, pid):
         entry = next((p for p in registry['projects'] if p.get('id') == pid), None)
         if not entry:
             return _agent_error('Project not found.', 404)
+        if enabled and not entry.get('checkpoints'):
+            revoke_project(_agent_sessions, sess['accountId'], pid)
         entry['checkpoints'] = enabled
         _save_agent_registry(sess, registry)
     result = {'id': pid, 'checkpoints': enabled, 'gitAvailable': _git_available()}
@@ -971,16 +1009,16 @@ def agent_git_restore(sess, pid):
         return _agent_error('Invalid commit reference.')
     raw_paths = body.get('paths')
 
-    if raw_paths:  # ── single/multi-file restore ──
+    if 'paths' in body:  # Only an omitted paths field means whole project.
         if not isinstance(raw_paths, list) or not raw_paths:
             return _agent_error('paths must be a non-empty array.')
         rels = []
         for p in raw_paths:
-            resolved = _safe_rel_path(pdir, str(p))
-            if not resolved:
+            resolved = _safe_rel_path(pdir, p)
+            if not resolved or resolved == pdir:
                 return _agent_error(f'Invalid path "{p}".')
             rels.append(os.path.relpath(resolved, pdir).replace(os.sep, '/'))
-        checkout = _run_git(pdir, ['checkout', ref, '--'] + rels)
+        checkout = _run_git(pdir, ['--literal-pathspecs', 'checkout', ref, '--'] + rels)
         if checkout.returncode != 0:
             return _agent_error(f'Restore failed: {(checkout.stderr or "")[:300]}')
         label = rels[0] if len(rels) == 1 else f'{len(rels)} files'
@@ -988,10 +1026,12 @@ def agent_git_restore(sess, pid):
         return _agent_ok({'restored': rels, 'checkpoint': cp})
 
     # ── whole-project restore ──
-    tree = _run_git(pdir, ['ls-tree', '-r', '--name-only', ref])
+    # Use raw NUL-delimited paths both ways. Git's line format quotes
+    # non-ASCII and control characters, making tracked paths look absent.
+    tree = _run_git(pdir, ['ls-tree', '-r', '-z', '--name-only', ref], text=False)
     if tree.returncode != 0:
-        return _agent_error(f'Unknown checkpoint: {(tree.stderr or "")[:200]}', 404)
-    target_files = set(l for l in tree.stdout.split('\n') if l)
+        return _agent_error('Unknown checkpoint: ' + tree.stderr[:200].decode('utf-8', 'replace'), 404)
+    target_files = {os.path.normcase(os.fsdecode(path)) for path in tree.stdout.split(b'\0') if path}
     checkout = _run_git(pdir, ['checkout', ref, '--', '.'])
     if checkout.returncode != 0:
         return _agent_error(f'Restore failed: {(checkout.stderr or "")[:300]}')
@@ -1023,19 +1063,20 @@ def agent_git_restore(sess, pid):
         for fname in files:
             full = os.path.join(root, fname)
             rel = os.path.relpath(full, pdir).replace(os.sep, '/')
-            if rel not in target_files:
+            if os.path.normcase(rel) not in target_files:
                 candidates.append((full, rel))
     ignored = set()
     if candidates:
         # _run_git has no stdin support, so call check-ignore directly.
         import subprocess as _sp
         try:
-            check = _sp.run(['git', 'check-ignore', '--stdin'], cwd=pdir, capture_output=True,
-                             timeout=30, encoding='utf-8', errors='replace',
-                             input='\n'.join(rel for _, rel in candidates))
-            ignored = set(l for l in check.stdout.split('\n') if l)
-        except Exception:
-            ignored = set()
+            check = _sp.run(['git', 'check-ignore', '-z', '--stdin'], cwd=pdir, capture_output=True,
+                            timeout=30, input=b''.join(os.fsencode(rel) + b'\0' for _, rel in candidates))
+            if check.returncode not in (0, 1):
+                return _agent_error('Could not verify ignored files. Cleanup cancelled.', 500)
+            ignored = {os.fsdecode(path) for path in check.stdout.split(b'\0') if path}
+        except (OSError, _sp.TimeoutExpired):
+            return _agent_error('Could not verify ignored files. Cleanup cancelled.', 500)
     removed = []
     for full, rel in candidates:
         if rel in ignored:
@@ -1417,6 +1458,7 @@ def agent_set_project_path(sess, pid):
             return _agent_error('Project not found.', 404)
         if any(os.path.realpath(p.get('path') or '') == target for p in registry['projects'] if p.get('id') != pid):
             return _agent_error('This folder is already registered as another project.', 409)
+        revoke_project(_agent_sessions, sess['accountId'], pid)
         entry['path'] = target
         _save_agent_registry(sess, registry)
     return _agent_ok({'id': pid, 'path': target})
@@ -1571,6 +1613,7 @@ def agent_delete_project(sess, pid):
         remaining = [p for p in registry['projects'] if p.get('id') != pid]
         if len(remaining) == len(registry['projects']):
             return _agent_error('Project not found.', 404)
+        revoke_project(_agent_sessions, sess['accountId'], pid)
         registry['projects'] = remaining
         _save_agent_registry(sess, registry)
     return _agent_ok()
@@ -1694,7 +1737,7 @@ def agent_file(sess, pid, rel_path):
     if not fpath:
         return _agent_error('Invalid file path.')
 
-    if request.method == 'GET':
+    if request.method in ('GET', 'HEAD'):
         if not os.path.isfile(fpath):
             return _agent_error('File not found.', 404)
         if os.path.getsize(fpath) > MAX_AGENT_FILE_SIZE:
@@ -1712,15 +1755,15 @@ def agent_file(sess, pid, rel_path):
     if request.method == 'PUT':
         try: body = request.get_json(force=True, silent=True) or {}
         except Exception: body = {}
-        content = body.get('content', '')
+        content = body.get('content')
         create_only = bool(body.get('createOnly'))
         if not isinstance(content, str):
             return _agent_error('content must be a string.')
         if len(content.encode('utf-8')) > MAX_AGENT_FILE_SIZE:
             return _agent_error('File too large (>5 MB).', 413)
-        if create_only and os.path.exists(fpath):
-            return _agent_error('File already exists.', 409)
         with _store_lock:
+            if create_only and os.path.exists(fpath):
+                return _agent_error('File already exists.', 409)
             os.makedirs(os.path.dirname(fpath), exist_ok=True)
             _atomic_write(fpath, content.encode('utf-8'))
         return _agent_ok({'path': rel_path, 'bytes': len(content.encode('utf-8'))})
@@ -1741,7 +1784,7 @@ def agent_dir(sess, pid, rel_path):
     if not pdir:
         return _agent_error('Project folder not found - was it moved or deleted?', 404)
     dpath = _safe_rel_path(pdir, rel_path)
-    if not dpath:
+    if not dpath or dpath == pdir:
         return _agent_error('Invalid folder path.')
 
     if request.method == 'POST':
@@ -1754,7 +1797,10 @@ def agent_dir(sess, pid, rel_path):
         if not os.path.isdir(dpath):
             return _agent_error('Folder not found.', 404)
         with _store_lock:
-            shutil.rmtree(dpath, ignore_errors=True)
+            try:
+                shutil.rmtree(dpath)
+            except OSError:
+                return _agent_error('Folder could not be fully removed.', 500)
         return _agent_ok({'path': rel_path})
 
 
@@ -1766,8 +1812,13 @@ def _resolve_move_copy_paths(pdir, body):
     rel_to = body.get('to')
     src = _safe_rel_path(pdir, rel_from) if rel_from else None
     dst = _safe_rel_path(pdir, rel_to) if rel_to else None
-    if not src or not dst:
+    if not src or not dst or src == pdir or dst == pdir:
         return None, None, None, None, _agent_error('Invalid from/to path.')
+    # Never clear the source or one of its parents as an overwrite target.
+    # The reverse direction would move/copy a directory into itself.
+    common = os.path.normcase(os.path.commonpath((src, dst)))
+    if common in (os.path.normcase(src), os.path.normcase(dst)):
+        return None, None, None, None, _agent_error('Source and destination overlap.')
     if not os.path.exists(src):
         return None, None, None, None, _agent_error('Source not found.', 404)
     return src, dst, rel_from, rel_to, None
@@ -1833,12 +1884,6 @@ def agent_copy(sess, pid):
     except Exception: body = {}
     src, dst, rel_from, rel_to, err = _resolve_move_copy_paths(pdir, body)
     if err: return err
-    if src == dst:
-        return _agent_error('Source and destination are the same path.')
-    # A folder can't be copied into its own subtree (mirrors the "..\ nested
-    # folder" footgun agent.warnSelfNested already warns about client-side).
-    if os.path.isdir(src) and (dst == src or dst.startswith(src + os.sep)):
-        return _agent_error('Cannot copy a folder into itself or a subfolder of itself.')
     if os.path.isdir(src):
         size = _dir_size(src)
         if size > MAX_AGENT_COPY_DIR_BYTES:
@@ -1900,6 +1945,11 @@ def _kb_clamp_top_k(value):
         return KB_TOP_K_DEFAULT
 
 
+def _kb_chunk_overlap(settings):
+    value = settings.get('chunkOverlap')
+    return CHUNK_OVERLAP_DEFAULT if value in (None, '') else int(value)
+
+
 # Optional dependencies. The KB feature degrades gracefully rather than
 # crashing the proxy at import time if one isn't installed - each code path
 # that needs one checks first and returns a clear error instead.
@@ -1938,6 +1988,49 @@ def _load_kb_registry(sess):
 
 def _save_kb_registry(sess, data):
     _save_encrypted_registry(sess, 'kb_registry', data)
+
+def _rekey_registries(old, new):
+    """Caller holds _store_lock. Keep encrypted originals until every write
+    succeeds. SQLite chunk text uses the same key as the registry."""
+    data = {name: _load_encrypted_registry(old, name, field) for name, field in _REGISTRIES.items()}
+    account = old['accountId']
+
+    def rotate_chunks(conn, source, target):
+        def reencrypt(blob):
+            return _agent_encrypt(target, _agent_decrypt(source, blob))
+        conn.create_function('reencrypt', 1, reencrypt)
+        with conn:
+            conn.execute('UPDATE chunks SET text_encrypted = reencrypt(text_encrypted)')
+
+    def restore(path, previous):
+        if previous is not None:
+            _atomic_write(path, previous)
+        elif os.path.isfile(path):
+            os.remove(path)
+
+    with contextlib.ExitStack() as resources, contextlib.ExitStack() as rollback:
+        for entry in data['kb_registry']['knowledgeBases']:
+            kb_id = entry['id']
+            if not _SAFE_KB_ID_RE.fullmatch(kb_id) or _kb_progress.get(kb_id, {}).get('status') in ('pending', 'indexing'):
+                raise ValueError('Knowledge base not ready')
+            path = _kb_db_path(account, kb_id)
+            if os.path.isfile(path):
+                resources.enter_context(_kb_locks[kb_id])
+                conn = resources.enter_context(contextlib.closing(sqlite3.connect(path)))
+                rotate_chunks(conn, old['key'], new['key'])
+                rollback.callback(rotate_chunks, conn, new['key'], old['key'])
+        for name, registry in data.items():
+            path = _key_path(account, name)
+            previous = None
+            if os.path.isfile(path):
+                with open(path, 'rb') as file:
+                    previous = file.read()
+            elif name != 'agent_projects':
+                continue
+            rollback.callback(restore, path, previous)
+            _save_encrypted_registry(new, name, registry)
+        rollback.pop_all()
+    return data['agent_projects']
 
 def _kb_validate_file_list(raw_paths):
     """Validates a list of absolute file paths for KB use (exists, is a
@@ -2057,35 +2150,28 @@ def _kb_chunk_text(text, chunk_tokens, overlap_tokens):
     """Word-based sliding-window chunking - word count as a simple,
     model-independent proxy for token count (exact token counting isn't
     critical for retrieval quality). Tries to end each chunk on a
-    paragraph/sentence boundary within its last ~15% rather than a hard
+    sentence boundary within its last ~15% rather than a hard
     mid-sentence cut, when one is nearby."""
     words = text.split()
     if not words:
         return []
     chunk_tokens = max(32, int(chunk_tokens or CHUNK_SIZE_TOKENS_DEFAULT))
     overlap_tokens = max(0, min(int(overlap_tokens or 0), chunk_tokens - 1))
-    step = max(1, chunk_tokens - overlap_tokens)
     n = len(words)
     chunks = []
     i = 0
     while i < n:
         end = min(i + chunk_tokens, n)
-        chunk_text = ' '.join(words[i:end])
         if end < n:
-            tail = chunk_text[-max(1, int(len(chunk_text) * 0.15)):]
-            for marker in ('\n\n', '. ', '.\n', '! ', '? '):
-                pos = tail.rfind(marker)
-                if pos != -1:
-                    cut = len(chunk_text) - len(tail) + pos + len(marker)
-                    if cut > len(chunk_text) * 0.5:
-                        chunk_text = chunk_text[:cut]
+            floor = max(i + overlap_tokens + 1, end - int(chunk_tokens * 0.15))
+            for boundary in range(end, floor - 1, -1):
+                if words[boundary - 1].endswith(('.', '!', '?')):
+                    end = boundary
                     break
-        chunk_text = chunk_text.strip()
-        if chunk_text:
-            chunks.append(chunk_text)
-        if end >= n:
+        chunks.append(' '.join(words[i:end]))
+        if end == n:
             break
-        i += step
+        i = end - overlap_tokens
     return chunks
 
 # Embedding call: generic OpenAI-compatible /embeddings
@@ -2119,8 +2205,15 @@ def _kb_get_embeddings(texts, embedding_cfg):
         )
     resp.raise_for_status()
     data = resp.json().get('data', [])
-    data.sort(key=lambda d: d.get('index', 0))
-    return [d['embedding'] for d in data]
+    if not isinstance(data, list) or len(data) != len(texts):
+        raise ValueError('Embedding server returned an unexpected number of vectors.')
+    indices = [item.get('index', i) for i, item in enumerate(data)]
+    if sorted(indices) != list(range(len(texts))):
+        raise ValueError('Embedding server returned invalid vector indices.')
+    vectors = [item['embedding'] for _, item in sorted(zip(indices, data), key=lambda pair: pair[0])]
+    if any(not isinstance(vec, list) or not vec for vec in vectors):
+        raise ValueError('Embedding server returned an empty or invalid vector.')
+    return vectors
 
 # Vector store (plain SQLite, brute-force cosine search)
 _kb_locks = defaultdict(threading.Lock)   # kbId -> Lock, guards that KB's sqlite file
@@ -2149,6 +2242,8 @@ def _kb_cosine_search(conn, query_vec, top_k):
     ).fetchall()
     if not rows:
         return []
+    if any(len(row[-1]) != len(query_vec) * 4 for row in rows):
+        raise ValueError('Embedding dimensions differ from the index. Use the original model or re-index.')
     scored = []
     if _np is not None:
         q = _np.asarray(query_vec, dtype='float32')
@@ -2178,6 +2273,7 @@ def _kb_run_index(account_id, kb_id, sess_key, full_reindex=True):
     progress = _kb_progress.setdefault(kb_id, {})
     progress.update({'status': 'indexing', 'done': 0, 'total': 0, 'error': None})
     sess = {'accountId': account_id, 'key': sess_key, 'ts': time.time()}
+    staged_path = None
     try:
         registry = _load_kb_registry(sess)
         entry = next((k for k in registry['knowledgeBases'] if k.get('id') == kb_id), None)
@@ -2191,7 +2287,7 @@ def _kb_run_index(account_id, kb_id, sess_key, full_reindex=True):
         settings = entry.get('settings') or {}
         embedding_cfg = settings.get('embedding') or {}
         chunk_tokens = settings.get('chunkTokens') or CHUNK_SIZE_TOKENS_DEFAULT
-        chunk_overlap = settings.get('chunkOverlap') or CHUNK_OVERLAP_DEFAULT
+        chunk_overlap = _kb_chunk_overlap(settings)
 
         # `files` maps every indexed path to the citation/dedup "source"
         # label, so same-named files from different folders stay distinct.
@@ -2235,26 +2331,26 @@ def _kb_run_index(account_id, kb_id, sess_key, full_reindex=True):
 
         db_path = _kb_db_path(account_id, kb_id)
         lock = _kb_locks[kb_id]
+        embed_dim = None
+        index_path = db_path
         if full_reindex:
-            with lock:
-                conn = _kb_open_db(db_path)
-                conn.execute('DELETE FROM chunks')
-                conn.commit()
-                conn.close()
+            # Keep the existing index searchable while embeddings are being rebuilt.
+            fd, staged_path = tempfile.mkstemp(suffix='.sqlite', dir=os.path.dirname(db_path))
+            os.close(fd)
+            index_path = staged_path
         else:
             # Incremental run (e.g. /kb/<id>/add-files): only embed files not
             # already indexed - v1 has no change detection, so an already
             # indexed file is assumed unchanged and skipped, not duplicated.
-            with lock:
-                conn = _kb_open_db(db_path)
+            with lock, contextlib.closing(_kb_open_db(db_path)) as conn:
                 already = {row[0] for row in conn.execute('SELECT DISTINCT source_file FROM chunks')}
-                conn.close()
+                row = conn.execute('SELECT length(embedding) FROM chunks LIMIT 1').fetchone()
+                if row:
+                    embed_dim = row[0] // 4
             files = [(fpath, rel) for fpath, rel in files if rel not in already]
         progress['total'] = len(files)
 
         failed_files = []
-        chunk_count = 0
-        embed_dim = None
         for fpath, rel in files:
             ext = os.path.splitext(fpath)[1].lower()
             pages, err = _kb_extract_pages(fpath, ext)
@@ -2278,43 +2374,53 @@ def _kb_run_index(account_id, kb_id, sess_key, full_reindex=True):
                 for b in range(0, len(to_embed), BATCH):
                     batch_texts = [t[2] for t in to_embed[b:b + BATCH]]
                     all_vecs.extend(_kb_get_embeddings(batch_texts, embedding_cfg))
-                if all_vecs and embed_dim is None:
-                    embed_dim = len(all_vecs[0])
+                file_dim = len(all_vecs[0]) if embed_dim is None else embed_dim
+                if any(len(vec) != file_dim for vec in all_vecs):
+                    raise ValueError('Embedding dimensions differ within the index.')
+                packed_vecs = [_kb_pack_vec(vec) for vec in all_vecs]
             except Exception as e:
                 failed_files.append(f'{rel} ({e})')
                 progress['done'] += 1
                 continue
 
-            with lock:
-                conn = _kb_open_db(db_path)
-                for (page_num, idx, piece), vec in zip(to_embed, all_vecs):
+            with lock, contextlib.closing(_kb_open_db(index_path)) as conn, conn:
+                for (page_num, idx, piece), vec in zip(to_embed, packed_vecs):
                     text_enc = _agent_encrypt(sess_key, {'t': piece})
                     conn.execute(
                         'INSERT INTO chunks (source_file, page, chunk_index, text_encrypted, content_hash, embedding) '
                         'VALUES (?,?,?,?,?,?)',
-                        (rel, page_num, idx, text_enc, _hashlib.sha256(piece.encode('utf-8')).hexdigest(), _kb_pack_vec(vec))
+                        (rel, page_num, idx, text_enc, _hashlib.sha256(piece.encode('utf-8')).hexdigest(), vec)
                     )
-                    chunk_count += 1
-                conn.commit()
-                conn.close()
+            embed_dim = file_dim
             progress['done'] += 1
 
+        with lock, contextlib.closing(_kb_open_db(index_path)) as conn:
+            file_count, chunk_count = conn.execute(
+                'SELECT COUNT(DISTINCT source_file), COUNT(*) FROM chunks'
+            ).fetchone()
+        status = 'ready_with_errors' if failed_files else 'ready'
         with _store_lock:
             registry = _load_kb_registry(sess)
             entry = next((k for k in registry['knowledgeBases'] if k.get('id') == kb_id), None)
             if entry:
-                entry['indexState'] = {
-                    'status': 'ready' if not failed_files else 'ready_with_errors',
-                    'fileCount': len(files) - len(failed_files),
-                    'failedFiles': failed_files[:50],
-                    'chunkCount': chunk_count,
-                    'embeddingDim': embed_dim,
-                    'lastIndexed': time.time(),
-                }
+                preserve = staged_path and failed_files and os.path.isfile(db_path)
+                state = entry.setdefault('indexState', {})
+                if not preserve:
+                    if staged_path:
+                        with lock:
+                            os.replace(staged_path, db_path)
+                        staged_path = None
+                    state.update(fileCount=file_count, chunkCount=chunk_count,
+                                 embeddingDim=embed_dim, lastIndexed=time.time())
+                state.update(status=status, failedFiles=failed_files[:50], error=None)
                 _save_kb_registry(sess, registry)
-        progress['status'] = 'ready'
+        progress['status'] = status
     except Exception as e:
         progress.update({'status': 'error', 'error': str(e)})
+    finally:
+        if staged_path:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(staged_path)
 
 # Same shape as _agent_error/_agent_ok above - kept as separate names for
 # readability in /kb/* routes, but same implementation.
@@ -2397,7 +2503,7 @@ def kb_create(sess):
                     'apiKey': (embedding.get('apiKey') or '').strip(),
                 },
                 'chunkTokens': int(body.get('chunkTokens') or CHUNK_SIZE_TOKENS_DEFAULT),
-                'chunkOverlap': int(body.get('chunkOverlap') or CHUNK_OVERLAP_DEFAULT),
+                'chunkOverlap': _kb_chunk_overlap(body),
                 'reranker': bool(body.get('reranker')),
                 'topK': _kb_clamp_top_k(body.get('topK') or KB_TOP_K_DEFAULT),
             },
@@ -2408,6 +2514,8 @@ def kb_create(sess):
         }
         registry['knowledgeBases'].append(entry)
         _save_kb_registry(sess, registry)
+        if source_type == 'folder' or file_list:
+            _kb_progress[kb_id] = {'status': 'pending'}
     # A drag-and-drop-only KB is intentionally created empty and receives
     # its files in the following /upload-files request; starting an empty
     # index job here would race that request and fail with 409.
@@ -2442,11 +2550,15 @@ def kb_list(sess):
             emb['apiKey'] = '••••••••'   # never send the real key back in a listing
         settings['embedding'] = emb
         folders = {os.path.dirname(f) for f in file_list}
+        index_state = dict(kb.get('indexState') or {})
+        live = _kb_progress.get(kb['id'])
+        if live and live.get('status') in ('indexing', 'error'):
+            index_state.update(live)
         out.append({
             'id': kb['id'], 'name': kb['name'], 'sourceType': kb.get('sourceType'),
             'path': target, 'fileCount': len(file_list), 'folderCount': len(folders),
             'missing': missing,
-            'settings': settings, 'indexState': kb.get('indexState') or {},
+            'settings': settings, 'indexState': index_state,
         })
     return _kb_ok({'knowledgeBases': out})
 
@@ -2534,12 +2646,14 @@ def kb_reindex(sess, kb_id):
         registry = _load_kb_registry(sess)
         entry, err = _kb_require_entry(registry, kb_id)
         if err: return err
+        if entry.get('sourceType') == 'import':
+            return _kb_error('Re-indexing requires the original source files. Create a knowledge base from those files.', 409)
         if _kb_progress.get(kb_id, {}).get('status') in ('pending', 'indexing'):
             return _kb_error('Already indexing.', 409)
         # Persist the transition before starting the background thread, or
         # the list endpoint's progress polling sees a stale "ready" state
         # and re-indexing appears to do nothing.
-        entry['indexState'] = {'status': 'pending', 'fileCount': 0, 'chunkCount': 0, 'lastIndexed': None}
+        entry.setdefault('indexState', {}).update(status='pending', error=None)
         _save_kb_registry(sess, registry)
         _kb_progress[kb_id] = {'status': 'pending', 'done': 0, 'total': 0, 'error': None}
     threading.Thread(target=_kb_run_index, args=(sess['accountId'], kb_id, sess['key'], True), daemon=True).start()
@@ -2595,7 +2709,7 @@ def kb_export(sess, kb_id):
             # own embedding setup - the apiKey does not (see comment above).
             'embedding': {'baseUrl': embedding_cfg.get('baseUrl') or '', 'model': embedding_cfg.get('model') or ''},
             'chunkTokens': settings.get('chunkTokens') or CHUNK_SIZE_TOKENS_DEFAULT,
-            'chunkOverlap': settings.get('chunkOverlap') or CHUNK_OVERLAP_DEFAULT,
+            'chunkOverlap': _kb_chunk_overlap(settings),
             'reranker': bool(settings.get('reranker')),
             'topK': _kb_clamp_top_k(settings.get('topK') or KB_TOP_K_DEFAULT),
         },
@@ -2610,6 +2724,11 @@ def kb_export(sess, kb_id):
 @app.route('/kb/import', methods=['POST', 'OPTIONS'])
 @_kb_route
 def kb_import(sess):
+    # Keep a password change from rotating keys halfway through an import.
+    with _store_lock:
+        return _kb_import_locked(sess)
+
+def _kb_import_locked(sess):
     if sqlite3 is None:
         return _kb_error('sqlite3 is not available in this Python installation.', 500)
     try: body = request.get_json(force=True, silent=True) or {}
@@ -2644,7 +2763,7 @@ def kb_import(sess):
                     'apiKey': (new_embedding.get('apiKey') or '').strip(),
                 },
                 'chunkTokens': int(src_settings.get('chunkTokens') or CHUNK_SIZE_TOKENS_DEFAULT),
-                'chunkOverlap': int(src_settings.get('chunkOverlap') or CHUNK_OVERLAP_DEFAULT),
+                'chunkOverlap': _kb_chunk_overlap(src_settings),
                 'reranker': bool(src_settings.get('reranker')),
                 'topK': _kb_clamp_top_k(src_settings.get('topK') or KB_TOP_K_DEFAULT),
             },
@@ -2703,7 +2822,7 @@ def kb_import(sess):
 
     resp = {'id': kb_id, 'name': name, 'imported': inserted, 'skipped': skipped}
     if embedding_cfg.get('model') and embedding_cfg.get('model') != entry['settings']['embedding']['model']:
-        resp['warning'] = 'Embedding model differs from the source KB - re-index for consistent search results.'
+        resp['warning'] = 'Use the source knowledge base’s embedding model for consistent search results.'
     return _kb_ok(resp)
 
 # DELETE /kb/<id> - unregister + remove its vector DB (source folder untouched)
@@ -2758,6 +2877,8 @@ def kb_search(sess, kb_id):
         conn = _kb_open_db(db_path)
         try:
             scored = _kb_cosine_search(conn, vecs[0], top_k)
+        except ValueError as e:
+            return _kb_error(str(e), 409)
         finally:
             conn.close()
     results = []
@@ -2792,7 +2913,7 @@ def kb_update_settings(sess, kb_id):
         if 'chunkTokens' in body:
             settings['chunkTokens'] = int(body.get('chunkTokens') or CHUNK_SIZE_TOKENS_DEFAULT)
         if 'chunkOverlap' in body:
-            settings['chunkOverlap'] = int(body.get('chunkOverlap') or CHUNK_OVERLAP_DEFAULT)
+            settings['chunkOverlap'] = _kb_chunk_overlap(body)
         if 'reranker' in body:
             settings['reranker'] = bool(body.get('reranker'))
         if 'topK' in body:
@@ -2911,7 +3032,7 @@ def kb_upload_files(sess, kb_id):
 
 @app.before_request
 def check_origin():
-    if request.path.startswith(('/proxy/', '/store', '/agent', '/chatgpt/', '/auth/callback')):
+    if request.path.startswith(('/proxy/', '/store', '/agent', '/kb/', '/chatgpt/', '/auth/callback')):
         origin = request.headers.get('Origin', '')
         host   = request.headers.get('Host', '')
         if origin and origin not in ALLOWED_ORIGINS:
@@ -3033,9 +3154,10 @@ _real_getaddrinfo = socket.getaddrinfo
 
 def _pinned_getaddrinfo(host, port, *args, **kwargs):
     if host == getattr(_dns_pin, 'host', None):
-        ip = _dns_pin.ip
-        family = socket.AF_INET6 if ':' in ip else socket.AF_INET
-        return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, port))]
+        pinned = _dns_pin.ip
+        addresses = (pinned,) if isinstance(pinned, str) else pinned
+        return [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, port, 0, 0)) if ':' in ip else
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, port)) for ip in addresses]
     return _real_getaddrinfo(host, port, *args, **kwargs)
 
 socket.getaddrinfo = _pinned_getaddrinfo
@@ -3086,13 +3208,15 @@ CORS_HEADERS = {
         'Ocp-Apim-Subscription-Key'           # Bing Search API
     ),
 }
-EXCLUDED_RESP_HEADERS = {
-    # Hop-by-hop headers (RFC 7230 §6.1) - forwarding these violates PEP 3333
-    # and crashes waitress.
-    'connection','keep-alive','proxy-authenticate','proxy-authorization',
-    'te','trailer','trailers','transfer-encoding','upgrade',
-    'content-encoding','content-length','server','x-powered-by','set-cookie','location',
+# The app consumes upstream data via fetch. Never serve an executable
+# resource or propagate upstream browser directives on the app's origin.
+_PROXY_TYPES = {
+    'application/json', 'application/x-ndjson', 'application/ndjson',
+    'text/event-stream', 'text/plain', 'application/octet-stream',
+    'audio/mpeg', 'audio/mp3', 'audio/ogg', 'audio/wav', 'audio/x-wav',
+    'audio/webm', 'audio/aac', 'audio/flac', 'audio/mp4', 'audio/pcm',
 }
+_PROXY_CSP = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 SECURITY_HEADERS = {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
@@ -3141,14 +3265,76 @@ SECURITY_HEADERS = {
 def add_security_headers(response):
     for k, v in CORS_HEADERS.items():   response.headers[k] = v
     for k, v in SECURITY_HEADERS.items(): response.headers[k] = v
+    if request.path.startswith(('/proxy/', '/store', '/agent/', '/kb/', '/chatgpt/', '/auth/')):
+        response.headers['Cache-Control'] = 'no-store'
+    if request.path.startswith('/proxy/'):
+        response.headers['Content-Security-Policy'] = _PROXY_CSP
     return response
 
 # Statische Dateien
 if STATIC_DIR not in sys.path:
     sys.path.insert(0, STATIC_DIR)  # Windows embeddable Python omits the script directory.
+from agent_runs import Denied, loopback_model_addresses, register_agent_runs, revoke_project
+from agent_policy import CLARIFICATION_TOOL, allows_clarification_tool, offered as agent_tool_offered
 from chatgpt_provider import register_chatgpt
-register_chatgpt(app, _agent_session_or_401, _load_encrypted_registry,
-                 _save_encrypted_registry, _store_lock, DATA_DIR, _atomic_write)
+_live_agent_run = register_agent_runs(
+    app, _agent_authed, _agent_ok, _agent_error, _agent_session_lock,
+    _load_agent_registry, _save_agent_registry, _project_root_for_id,
+    lambda root, path: _safe_rel_path(root, path, check_ancestors=True),
+    AGENT_IGNORE_DIRS, _atomic_write, _agent_sessions)
+
+def _check_agent_transfer(endpoint, body, connection=''):
+    token = request.headers.get('X-Agent-Run')
+    purpose = request.headers.get('X-Agent-Purpose')
+    if token is None and purpose is None:
+        return
+    with _agent_session_lock:
+        sess = _agent_session_or_401()
+        if not sess:
+            raise Denied('inactive_run', 401)
+        run = _live_agent_run(sess, token)
+        target = run['targets'].get(purpose)
+        if (request.method != 'POST' or not target or target['endpoint'] != endpoint or
+                target.get('connection', '') != connection or not isinstance(body, dict) or
+                body.get('model') != target['model'] or not isinstance(body.get('messages'), list)):
+            raise Denied('invalid_recipient')
+        messages = body['messages']
+        if purpose == 'planner':
+            if (run['scope']['mode'] != 'edit' or run.get('planner_sent') or body.get('tools') or
+                    any(not isinstance(msg, dict) or msg.get('role') not in ('user', 'system') or
+                        not isinstance(msg.get('content'), str) for msg in messages) or
+                    [msg['role'] for msg in messages] not in (['user'], ['system', 'user'])):
+                raise Denied('invalid_recipient')
+            run['planner_sent'] = True
+            return
+        if run['scope']['direct'] and run.get('main_sent'):
+            raise Denied('invalid_recipient')
+        tools = body.get('tools', [])
+        if not isinstance(tools, list) or len(tools) > 32:
+            raise Denied('invalid_recipient')
+        for tool in tools:
+            description = tool.get('function', tool) if isinstance(tool, dict) else None
+            if not isinstance(description, dict):
+                raise Denied('invalid_recipient')
+            name = description.get('name')
+            if name == CLARIFICATION_TOOL['name']:
+                allowed = allows_clarification_tool(tool, run['scope'])
+            else:
+                allowed = agent_tool_offered(name, run['scope'])
+            if not allowed:
+                raise Denied('invalid_recipient')
+        if 'attachments' not in target['categories']:
+            for msg in messages:
+                content = msg.get('content') if isinstance(msg, dict) else None
+                if isinstance(content, list) and any(isinstance(part, dict) and
+                   part.get('type') in ('document', 'file', 'image', 'image_url', 'input_file', 'input_image') for part in content):
+                    raise Denied('invalid_recipient')
+        run['main_sent'] = True
+        return target.get('loopbackOnly', False)
+
+_cancel_chatgpt_session = register_chatgpt(
+    app, _agent_session_or_401, _load_encrypted_registry, _save_encrypted_registry,
+    _store_lock, DATA_DIR, _atomic_write, _check_agent_transfer)
 
 @app.route('/')
 def index():
@@ -3156,18 +3342,15 @@ def index():
 
 @app.route('/<path:filename>')
 def static_files(filename):
-    if filename.startswith('proxy/'):
-        return _proxy_request(filename[len('proxy/'):])
     safe_path = os.path.realpath(os.path.join(STATIC_DIR, filename))
-    if not safe_path.startswith(STATIC_DIR + os.sep) and safe_path != STATIC_DIR:
+    if not safe_path.startswith(STATIC_DIR + os.sep):
         abort(404)
-    basename = os.path.basename(filename).lower()
-    if basename.startswith('.') or any(
-        basename.endswith(e) for e in ['.py','.key','.pem','.env','.ini','.cfg','.log']
-    ): abort(404)
-    if os.path.isfile(safe_path):
-        return send_from_directory(STATIC_DIR, filename)
-    abort(404)
+    # Validate the resolved path, including junction and symlink targets.
+    relative = os.path.relpath(safe_path, STATIC_DIR).replace(os.sep, '/')
+    if relative not in {'kiconnect.html', 'kiconnect.css', 'kiconnect-languages-i18n.js',
+                        'kiconnect-mathjax-config.js'} and not relative.startswith(('_js/', '_lang/', '_render/')):
+        abort(404)
+    return send_from_directory(STATIC_DIR, relative)
 
 # Proxy
 @app.route('/proxy/<path:target>', methods=['GET', 'POST', 'OPTIONS'])
@@ -3189,6 +3372,14 @@ def _proxy_request(target_url):
     # before forwarding so it never reaches the upstream API.
     fwd_params = request.args.copy()
     lan_confirmed = fwd_params.pop('kic_lan_confirm', None) == '1'
+    loopback_only = False
+    if request.headers.get('X-Agent-Run') is not None or request.headers.get('X-Agent-Purpose') is not None:
+        try:
+            if fwd_params:
+                raise Denied('invalid_recipient')
+            loopback_only = _check_agent_transfer(target_url, request.get_json(silent=True))
+        except Denied as exc:
+            return _agent_error(exc.reason, exc.status)
 
     ok, reason, needs_confirm, pinned_ip = is_allowed(target_url, request.method, confirmed=lan_confirmed)
     if not ok:
@@ -3196,6 +3387,10 @@ def _proxy_request(target_url):
         status = 428 if needs_confirm else 403
         body = json.dumps({'error': reason, 'code': 'lan_confirm_required' if needs_confirm else 'blocked'})
         return Response(body, status, content_type='application/json')
+    if loopback_only:
+        pinned_ip = loopback_model_addresses(target_url)
+        if not pinned_ip:
+            return _agent_error('invalid_recipient', 403)
 
     ALLOWED_REQ_HEADERS = {
         'authorization','content-type','x-api-key',
@@ -3227,22 +3422,29 @@ def _proxy_request(target_url):
     if len(body) > MAX_BODY_SIZE:
         return Response('{"error":"Request body too large."}', 413, content_type='application/json')
 
-    print(f'  -> {request.method:6s} {target_url[:90]}')
+    print(f'  -> {request.method:6s}')
     target_host = urlparse(target_url).hostname or ''
     try:
         # Pinned to the exact IP is_allowed() already vetted above - see
         # _pin_dns()/_pinned_getaddrinfo() for why this matters.
+        options = dict(method=request.method, url=target_url, headers=fwd_headers,
+                       data=body, params=fwd_params, stream=True,
+                       timeout=(10, 180), verify=True, allow_redirects=False)
         with _pin_dns(target_host, pinned_ip):
-            upstream = requests.request(
-                method=request.method, url=target_url, headers=fwd_headers,
-                data=body, params=fwd_params, stream=True,
-                timeout=(10, 180), verify=True, allow_redirects=False,
-            )
-        resp_headers = {k: v for k, v in upstream.headers.items()
-                        if k.lower() not in EXCLUDED_RESP_HEADERS}
-        resp_headers.update(CORS_HEADERS); resp_headers.update(SECURITY_HEADERS)
-
-        is_event_stream = upstream.headers.get('Content-Type', '').lower().startswith('text/event-stream')
+            if loopback_only:
+                # The local transfer must stay on loopback even if the
+                # proxy process inherited HTTP_PROXY or HTTPS_PROXY.
+                with requests.Session() as session:
+                    session.trust_env = False
+                    upstream = session.request(**options)
+            else:
+                upstream = requests.request(**options)
+        media_type = upstream.headers.get('Content-Type', '').partition(';')[0].strip().lower()
+        resp_headers = {'Content-Type': media_type if media_type in _PROXY_TYPES else 'text/plain; charset=utf-8'}
+        if media_type in ('text/html', 'application/xhtml+xml'):
+            # Preserve the parser hint for HTML fragments without a root tag.
+            resp_headers['X-KiConnect-Page'] = 'html'
+        is_event_stream = media_type == 'text/event-stream'
         if is_event_stream:
             resp_headers['X-Accel-Buffering'] = 'no'
 
@@ -3256,7 +3458,9 @@ def _proxy_request(target_url):
                 print(f'  Stream error: {type(e).__name__}')
 
         print(f'  <- {upstream.status_code}')
-        return Response(generate(), status=upstream.status_code, headers=resp_headers)
+        response = Response(generate(), status=upstream.status_code, headers=resp_headers)
+        response.call_on_close(upstream.close)
+        return response
 
     except requests.exceptions.SSLError:
         return Response('{"error":"SSL certificate invalid."}', 502, content_type='application/json')

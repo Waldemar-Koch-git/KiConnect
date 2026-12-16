@@ -3,7 +3,7 @@ import { escHtml } from '../chat/chat-render.js';
 import { renderSidebar } from '../chat/chat-sidebar.js';
 import { state } from './state.js';
 import { renderProviderList, updateActiveProviderInfo } from '../providers/provider-crud.js';
-import { configureThinkingSlider, renderModelMaxList, splitModelId, updateThinkingIntensityUI } from '../providers/provider-models.js';
+import { renderModelMaxList } from '../providers/provider-models.js';
 import { _languageChangeListeners } from '../ui/misc-ui.js';
 import { renderProfileList, updateProfileBadge } from '../ui/profiles.js';
 import { TOUR_STEPS } from '../ui/tour.js';
@@ -60,12 +60,6 @@ export function setLang(code) {
   retranslateCodeBlockButtons();
   retranslateBattleTiles();
   
-  if (typeof updateThinkingIntensityUI === 'function') updateThinkingIntensityUI();
-  if (typeof configureThinkingSlider === 'function') {
-    const { modelId } = (typeof splitModelId === 'function' && state.config?.model)
-      ? splitModelId(state.config.model) : { modelId: '' };
-    configureThinkingSlider(modelId);
-  }
   if (typeof syncCustomDropdown === 'function') syncCustomDropdown();
   (_languageChangeListeners || []).forEach(fn => fn());
   retranslateChatgptErrors();

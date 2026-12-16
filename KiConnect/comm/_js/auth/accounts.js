@@ -1,5 +1,5 @@
 import { deriveRawBitsPBKDF2, getCryptoKey, hashPasswordPBKDF2 } from './crypto.js';
-import { _registryPut, _storeDel, _storeDeleteAccountDir, _storeListKeys, loadAccountRegistryAsync, resetSaveCache, save, saveAccountRegistry } from './storage.js';
+import { _registryPut, _storeDeleteAccountDir, loadAccountRegistryAsync, resetSaveCache, save, saveAccountRegistry } from './storage.js';
 import { bootApp, closePanels, setupEventListeners, showView } from '../core/boot.js';
 import { applyTranslations, t, tf } from '../core/i18n.js';
 import { freshConfig, state } from '../core/state.js';
@@ -107,13 +107,23 @@ export function onSessionLock(cb) { (_sessionLockListeners || (_sessionLockListe
 
 export async function unlockAgentSession(...args) {
   const r = await unlockAgentSessionOriginal(...args);
-  (_sessionUnlockListeners || []).forEach(fn => fn());
+  if (r) (_sessionUnlockListeners || []).forEach(fn => fn());
   return r;
+}
+
+let sessionGeneration = 0;
+
+function releaseSession(token) {
+  if (token) fetch('/agent/session/lock', {
+    method: 'POST', headers: { 'X-Agent-Session': token }, keepalive: true,
+  }).catch(() => {});
 }
 
 export async function unlockAgentSessionOriginal() {
   const acc = getAccount(state._activeAccountId);
   if (!acc || !state._sessionPassphrase) return;
+  const generation = ++sessionGeneration;
+  const passphrase = 'kic-agent-v1|' + state._sessionPassphrase;
   let agentSalt = acc.agentSalt;
   if (!agentSalt) {
     const saltBuf = crypto.getRandomValues(new Uint8Array(16));
@@ -122,51 +132,53 @@ export async function unlockAgentSessionOriginal() {
     await _registryPut(state._accounts); // persist before first use, same reasoning as encSalt
   }
   const saltBytes = Uint8Array.from(atob(agentSalt), c => c.charCodeAt(0));
-  const passphrase = 'kic-agent-v1|' + state._sessionPassphrase;
   try {
     const rawKey = await deriveRawBitsPBKDF2(passphrase, saltBytes);
+    if (generation !== sessionGeneration) return false;
     const keyB64 = btoa(String.fromCharCode(...rawKey));
     const res = await fetch('/agent/session/unlock', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: state._activeAccountId, key: keyB64 }),
+      body: JSON.stringify({ accountId: acc.id, key: keyB64 }),
     });
-    await _applyAgentSessionResponse(res);
-  } catch {
-    state._agentSessionToken = null; state._agentProjects = [];
-  }
+    return await _applyAgentSessionResponse(res, generation);
+  } catch { return false; }
 }
 
-export async function _applyAgentSessionResponse(res) {
-  if (!res.ok) { state._agentSessionToken = null; state._agentProjects = []; return; }
+export async function _applyAgentSessionResponse(res, generation) {
+  if (!res.ok) return false;
   const data = await res.json();
-  state._agentSessionToken = data.token || null;
+  if (!data.token) return false;
+  if (generation !== sessionGeneration) {
+    releaseSession(data.token);
+    return false;
+  }
+  state._agentSessionToken = data.token;
   state._agentProjects = Array.isArray(data.projects) ? data.projects : [];
+  return true;
 }
 
 export async function rekeyAgentSession(...args) {
   const r = await rekeyAgentSessionOriginal(...args);
-  (_sessionRekeyListeners || []).forEach(fn => fn());
+  if (r) (_sessionRekeyListeners || []).forEach(fn => fn());
   return r;
 }
 
-export async function rekeyAgentSessionOriginal() {
+export async function rekeyAgentSessionOriginal(newPassword) {
   const acc = getAccount(state._activeAccountId);
-  if (!state._agentSessionToken || !acc?.agentSalt || !state._sessionPassphrase) {
-    return unlockAgentSession();
-  }
+  if (!state._agentSessionToken || !acc?.agentSalt || !newPassword) return false;
+  const generation = ++sessionGeneration;
   try {
     const saltBytes = Uint8Array.from(atob(acc.agentSalt), c => c.charCodeAt(0));
-    const newRawKey = await deriveRawBitsPBKDF2('kic-agent-v1|' + state._sessionPassphrase, saltBytes);
+    const newRawKey = await deriveRawBitsPBKDF2('kic-agent-v1|' + newPassword, saltBytes);
+    if (generation !== sessionGeneration) return false;
     const newKeyB64 = btoa(String.fromCharCode(...newRawKey));
     const res = await fetch('/agent/session/rekey', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...agentSessionHeader() },
       body: JSON.stringify({ newKey: newKeyB64 }),
     });
-    await _applyAgentSessionResponse(res);
-  } catch {
-    state._agentSessionToken = null; state._agentProjects = [];
-  }
+    return await _applyAgentSessionResponse(res, generation);
+  } catch { return false; }
 }
 
 export function lockAgentSession(...args) {
@@ -175,9 +187,8 @@ export function lockAgentSession(...args) {
 }
 
 export function lockAgentSessionOriginal() {
-  if (state._agentSessionToken) {
-    fetch('/agent/session/lock', { method: 'POST', headers: { 'X-Agent-Session': state._agentSessionToken } }).catch(() => {});
-  }
+  sessionGeneration++;
+  releaseSession(state._agentSessionToken);
   state._agentSessionToken = null;
   state._agentProjects = [];
 }
@@ -554,29 +565,17 @@ export async function forgotPassword() {
   // Must await: _showAccountViewAfterChange() renders the account grid from
   // the in-memory _accounts array, which deleteAccount() only updates
   // partway through its async run.
-  await deleteAccount(state._selectedLoginAccountId);
+  if (!await deleteAccount(state._selectedLoginAccountId)) return;
   state._selectedLoginAccountId = null;
   _stopLockCountdown();
   _showAccountViewAfterChange();
 }
 
 export async function deleteAccount(accountId) {
-  // Remove all data from server store and localStorage. Ask the server
-  // which keys exist rather than deleting a hardcoded list (a previous one
-  // was missing 'profileFolders'); falls back to a hardcoded list only if
-  // the listing call fails.
-  if (state._storeAvailable) {
-    const serverKeys = await _storeListKeys(accountId);
-    const keysToDelete = (serverKeys && serverKeys.length) ? serverKeys : [
-      'config','providers','profiles','profileFolders','folders','chats',
-      'current_chat','sidebar_w','sidebar_collapsed',
-    ];
-    await Promise.allSettled(
-      keysToDelete.map(k => _storeDel(accountId, k))
-    );
-    // Individual key deletes above leave an empty directory behind — remove
-    // the account's whole data directory too (see _storeDeleteAccountDir).
-    await _storeDeleteAccountDir(accountId);
+  // Never delete individual sections before the server authorizes removal.
+  if (state._storeAvailable && !await _storeDeleteAccountDir(accountId, agentSessionHeader())) {
+    toast(t('account.deleteConfirmPwdLabel'));
+    return false;
   }
   const prefix = `kic_${accountId}_`;
   const keys = Object.keys(localStorage).filter(k => k.startsWith(prefix));
@@ -594,6 +593,7 @@ export async function deleteAccount(accountId) {
     localStorage.removeItem('kic_active_account');
   }
   toast(t('account.deleted'));
+  return true;
 }
 
 export function changeAccountName() {
@@ -621,12 +621,18 @@ export async function changeLoginPassword() {
   }
   // password length: kein Minimum enforced - strength indicator informiert den Benutzer
   if (newPw !== confirmPw) { toast(t('js.pwdMismatch')); return; }
+  if (!newPw) { toast(t('settings.newPwdPlaceholder')); return; }
+  // Keep the old login and data key intact if the proxy rejects rotation.
+  if (acc?.agentSalt && !await rekeyAgentSession(newPw)) {
+    toast(t('agent.err.sessionExpired'));
+    return;
+  }
   await storeAccountPasswordHash(state._activeAccountId, newPw);
   setSessionPassphrase(newPw);
   // Neuen CryptoKey build + Session token neu write
   await getCryptoKey();
   await _writeSessionToken();
-  await rekeyAgentSession();
+  if (!acc?.agentSalt) await unlockAgentSession();
   await save();
   const durMs = getSessionDurationMs();
   if (durMs > 0) localStorage.setItem(`kic_${state._activeAccountId}_session_expiry`, String(Date.now() + durMs));

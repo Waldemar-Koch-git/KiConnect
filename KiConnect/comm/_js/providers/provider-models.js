@@ -1,3 +1,4 @@
+import { hasCompatEffort, hasObservedThinking, observeThinking, setThinkingChoice, thinkingChoice, updateCompatEffort } from './compat-effort.js';
 import { providerReady, providerAuthHeaders, providerRequestBody, providerResponseError } from './chatgpt-auth.js';
 import { _saveOrCache, save } from '../auth/storage.js';
 import { renderAttachments } from '../chat/chat-attachments.js';
@@ -147,9 +148,9 @@ export function providerForModel(fullModelId) {
   return state.providers.find(p => p.id === providerId) || null;
 }
 
-export function effectiveMaxTokens() {
+export function effectiveMaxTokens(model = state.config.model) {
   const profile = activeProfile();
-  const { modelId } = splitModelId(state.config.model);
+  const { modelId } = splitModelId(model);
   const modelMax = getModelMaxOutput(modelId);
   if (profile && !profile.useModelMax && profile.maxTokens) return Math.min(profile.maxTokens, modelMax);
   return modelMax;
@@ -461,6 +462,7 @@ export async function fetchModels() {
         if (!res.ok) throw new Error(res.status);
         const data = await res.json();
         const rawModels = data.data || data.models || [];
+        updateCompatEffort(provider, rawModels);
         if (provider.type === 'openrouter') {
           let orCacheUpdated = false;
           const seenIds = new Set();
@@ -494,7 +496,7 @@ export async function fetchModels() {
             if (seenIds.has(id)) return;
             seenIds.add(id);
             const knownLabel = KNOWN_MODELS[id]?.label;
-            const isThinking = THINKING_MODELS.has(id) || isThinkingCapable(id);
+            const isThinking = isThinkingCapableForProvider(provider, id);
             const lbl = (knownLabel || id) + (isThinking ? ' 🧠' : '');
             groupModels.push({ fullId: makeModelId(provider.id, id), label: lbl, modelId: id });
           });
@@ -534,6 +536,12 @@ function _pruneBattleSelection(availableIds) {
 export function applyModelGroupsToUI(allGroups) {
   const ph = `<option value="">${escHtml(t('js.selectModel'))}</option>`;
   if (!allGroups.length) {
+    const button = document.getElementById('thinkingToggle');
+    button.disabled = true;
+    displayThinkingMode(button, 'default');
+    button.classList.remove('active');
+    document.getElementById('thinkingObserved').hidden = true;
+    document.getElementById('thinkingIntensity').classList.remove('visible');
     ['modelSelector','modelInput'].forEach(id => { const el=document.getElementById(id); if(el) el.innerHTML=ph; });
     if (window.buildCustomDropdownData) buildCustomDropdownData();
     syncAllModelSelects();
@@ -627,7 +635,7 @@ export function isOpenAIDirectThinkingModel(modelId) {
 }
 
 export function isThinkingCapableForProvider(provider, modelId) {
-  return ['openai-direct', 'chatgpt'].includes(provider?.type) ? isOpenAIDirectThinkingModel(modelId) : isThinkingCapable(modelId);
+  return ['openai-direct', 'chatgpt'].includes(provider?.type) ? isOpenAIDirectThinkingModel(modelId) : hasCompatEffort(provider, modelId) || isThinkingCapable(modelId);
 }
 
 function openAIDirectModelLabel(modelId, label) {
@@ -679,73 +687,153 @@ export function usesTokenBudget(modelId) {
   return CLAUDE_LEGACY_THINKING_RE.test(bare);
 }
 
+function thinkingOptions(provider, id) {
+  if (provider?.type === 'mistral' && isMistralNativeThinkingModel(id)) return ['default'];
+  if (provider?.type === 'mistral' && isMistralAdjustableThinkingModel(id)) return ['default', 'none', 'high'];
+  if (['zhipu', 'minimax'].includes(provider?.type) ||
+      (provider?.type === 'anthropic' && usesTokenBudget(id) && !isAdaptiveThinkingModel(id))) {
+    return ['default', 'none', 'on'];
+  }
+  return ['default', 'none', 'low', 'medium', 'high'];
+}
+
+export function thinkingMode(provider, id) {
+  const options = thinkingOptions(provider, id);
+  const choice = thinkingChoice(provider, id);
+  // The old unchecked toggle omitted the parameter for compatible servers.
+  if (choice === true) {
+    const level = ['low', 'medium', 'high'][state.config.thinkingIntensity - 1] || 'medium';
+    return options.includes(level) ? level : options.at(-1);
+  }
+  if (choice === false && ['zhipu', 'minimax', 'mistral'].includes(provider?.type) &&
+      isThinkingCapableForProvider(provider, id) && options.includes('none')) return 'none';
+  return options.includes(choice) ? choice : 'default';
+}
+
+// All chat, comparison, web and agent requests use the target model's own mode.
+export function applyThinking(body, provider) {
+  const mode = thinkingMode(provider, body.model);
+  if (mode === 'default') return;
+  const off = mode === 'none';
+  if (provider.type === 'anthropic') {
+    if (off) body.thinking = { type: 'disabled' };
+    else if (isAdaptiveThinkingModel(body.model)) {
+      body.thinking = { type: 'adaptive' };
+      body.output_config = { effort: mode };
+      delete body.temperature;
+    } else {
+      const budget = mode === 'on' ? (state.config.thinkingBudget || 8000) : { low: 2000, medium: 8000, high: 20000 }[mode];
+      body.thinking = { type: 'enabled', budget_tokens: budget };
+      body.temperature = 1;
+      body.max_tokens = Math.max(body.max_tokens || 0, budget + 2000);
+    }
+  } else if (provider.type === 'zhipu' || provider.type === 'minimax') {
+    body.thinking = { type: off ? 'disabled' : provider.type === 'minimax' ? 'adaptive' : 'enabled' };
+    if (provider.type === 'minimax') body.reasoning_split = true;
+  } else {
+    body.reasoning_effort = mode;
+  }
+}
+
+export function recordThinking(provider, modelId, message, usage) {
+  if (!observeThinking(provider, modelId, message, usage)) return;
+  if (state.config.model === makeModelId(provider.id, modelId)) {
+    document.getElementById('thinkingObserved').hidden = false;
+  }
+  save();
+}
+
+
+function displayThinkingMode(button, mode, options = ['default']) {
+  const menu = document.getElementById('thinkingMenu');
+  menu.hidden = true;
+  button.setAttribute('aria-expanded', 'false');
+  button.value = mode;
+  button.classList.toggle('active', mode !== 'default');
+  for (const item of menu.children) {
+    item.hidden = item.disabled = !options.includes(item.value);
+    item.setAttribute('aria-checked', String(item.value === mode));
+    if (item.value === mode) {
+      const value = document.getElementById('thinkingValue');
+      value.dataset.i18n = item.dataset.i18n;
+      value.textContent = t(item.dataset.i18n);
+    }
+  }
+}
+
+export function bindThinkingMenu() {
+  const button = document.getElementById('thinkingToggle');
+  const menu = document.getElementById('thinkingMenu');
+  const picker = button.parentElement;
+  function close() {
+    menu.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+  }
+  function open() {
+    if (button.disabled) return;
+    menu.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    menu.querySelector('[aria-checked="true"]')?.focus();
+  }
+  button.addEventListener('click', () => menu.hidden ? open() : close());
+  menu.addEventListener('click', e => {
+    const item = e.target.closest('button');
+    if (!item || item.disabled) return;
+    selectThinkingMode(item.value);
+    button.focus();
+  });
+  picker.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !menu.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      button.focus();
+    } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+      e.preventDefault();
+      if (menu.hidden) return open();
+      const items = [...menu.children].filter(item => !item.disabled);
+      const index = items.indexOf(e.target);
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1
+        : (index + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items[next]?.focus();
+    }
+  });
+  picker.addEventListener('focusout', e => { if (!picker.contains(e.relatedTarget)) close(); });
+  document.addEventListener('pointerdown', e => { if (!menu.hidden && !picker.contains(e.target)) close(); });
+}
+
 export function updateThinkingUI() {
-  const chatgpt = providerForModel(state.config.model)?.type === 'chatgpt';
+  const provider = providerForModel(state.config.model);
+  const chatgpt = provider?.type === 'chatgpt';
   ['temperature', 'peTemp', 'maxTokens', 'peMaxTokensSlider', 'peUseModelMax'].forEach(id => {
     const input = document.getElementById(id);
     if (input) { input.disabled = chatgpt; input.title = chatgpt ? t('chatgpt.notAdjustable') : ''; }
   });
   const { modelId } = splitModelId(state.config.model);
-  const capable = isThinkingCapableForProvider(providerForModel(state.config.model), modelId);
-  const group = document.getElementById('thinkingGroup');
-  if (group) group.style.display = capable ? 'flex' : 'none';
-  if (!capable && state.config.thinkingEnabled) {
-    state.config.thinkingEnabled = false;
-    document.getElementById('thinkingToggle')?.classList.remove('active');
-    document.getElementById('thinkingIntensity')?.classList.remove('visible');
-  }
-  configureThinkingSlider(modelId);
+  const mode = thinkingMode(provider, modelId);
+  const options = thinkingOptions(provider, modelId);
+  const button = document.getElementById('thinkingToggle');
+  button.disabled = !provider || !modelId || options.length === 1;
+  displayThinkingMode(button, mode, options);
+  document.getElementById('thinkingObserved').hidden = !hasObservedThinking(provider, modelId);
+  document.getElementById('thinkingIntensity').classList.toggle('visible', provider?.type === 'anthropic' && mode === 'on');
   updateThinkingIntensityUI();
 }
 
-export function configureThinkingSlider(modelId) {
-  const slider = document.getElementById('thinkingIntensitySlider');
-  const label  = document.getElementById('thinkingIntensityLabel');
-  const wrap   = document.getElementById('thinkingIntensity');
-  if (!slider) return;
-  // Fixed-thinking models (currently MiniMax) have no low/medium/high effort
-  // level to pick — thinking is just on or off, so hide the slider entirely.
-  if (wrap) wrap.classList.toggle('fixed-hidden', isFixedThinkingModel(modelId));
-  if (isFixedThinkingModel(modelId)) return;
-  if (usesTokenBudget(modelId) && !isAdaptiveThinkingModel(modelId)) {
-    // Legacy Claude 3.7: budget slider in tokens
-    slider.min='1024'; slider.max='32000'; slider.step='256';
-    slider.value = String(state.config.thinkingBudget || 8000);
-    if (label) label.textContent = t('thinking.budget');
-  } else {
-    // Claude 4+ (adaptive) or non-Anthropic thinking models: 3-level effort slider
-    slider.min='1'; slider.max='3'; slider.step='1';
-    slider.value = String(state.config.thinkingIntensity || 2);
-    if (label) label.textContent = t('thinking.intensity');
-  }
-}
-
 export function updateThinkingIntensityUI() {
-  const slider = document.getElementById('thinkingIntensitySlider');
-  const label  = document.getElementById('thinkingIntensityVal');
-  if (!slider || !label) return;
-  const { modelId } = splitModelId(state.config.model);
-  if (isFixedThinkingModel(modelId)) return;
-  // Legacy Claude 3.7: show token budget (e.g. "8k tok")
-  if (usesTokenBudget(modelId) && !isAdaptiveThinkingModel(modelId)) {
-    const budget = state.config.thinkingBudget || 8000;
-    label.textContent = budget >= 1000 ? (budget/1000).toFixed(1).replace('.0','')+'k tok' : budget+' tok';
-  } else {
-    // Claude 4+ adaptive and all other thinking models: show translated effort label
-    const val = state.config.thinkingIntensity || 2;
-    const ikeys = { 1:'thinking.low', 2:'thinking.medium', 3:'thinking.high' };
-    label.textContent = t(ikeys[val]);
-  }
+  const budget = state.config.thinkingBudget || 8000;
+  document.getElementById('thinkingIntensitySlider').value = String(budget);
+  document.getElementById('thinkingIntensityVal').textContent = budget + ' tok';
 }
 
-export function toggleThinking() {
+export function selectThinkingMode(mode) {
   const { modelId } = splitModelId(state.config.model);
-  if (!isThinkingCapableForProvider(providerForModel(state.config.model), modelId)) return;
-  state.config.thinkingEnabled = !state.config.thinkingEnabled;
-  document.getElementById('thinkingToggle')?.classList.toggle('active', state.config.thinkingEnabled);
-  document.getElementById('thinkingIntensity')?.classList.toggle('visible', state.config.thinkingEnabled);
+  const provider = providerForModel(state.config.model);
+  if (!provider || !modelId || !thinkingOptions(provider, modelId).includes(mode)) return;
+  setThinkingChoice(provider, modelId, mode);
+  updateThinkingUI();
   save();
-  toast(state.config.thinkingEnabled ? t('js.thinkingEnabled') : t('js.thinkingDisabled'));
+  if (mode === 'default') toast(t('thinking.serverHint'));
 }
 
 // Extension point: mirrors #modelSelector's catalog to other <select>s
@@ -764,11 +852,6 @@ export function syncAllModelSelects() {
     el.innerHTML = src.innerHTML;
     if (prevValue && Array.from(el.options).some(o => o.value === prevValue)) el.value = prevValue;
   });
-}
-
-export function _stripStoredThinking(storedText) {
-  const m = /^<thinking>\n[\s\S]*?\n<\/thinking>\n\n([\s\S]*)$/.exec(storedText || '');
-  return m ? m[1] : (storedText || '');
 }
 
 export const AGENTIC_WEB_TOOLS_ANTHROPIC = [
@@ -815,6 +898,7 @@ export async function callModelForAgenticWebTurn(msgs, provider, modelId) {
     // Same global Agent-Profiles master switch as chat-send.js's request
     // builders — see core/state.js DEFAULT_CONFIG.profilesEnabled.
     if (state.config.profilesEnabled && state.config.systemPrompt) body.system = [{ type: 'text', text: state.config.systemPrompt, cache_control: { type: 'ephemeral', ttl: '1h' } }];
+    applyThinking(body, provider);
     const res = await fetch(proxyUrl('https://api.anthropic.com/v1/messages'), {
       method: 'POST',
       headers: {
@@ -835,11 +919,9 @@ export async function callModelForAgenticWebTurn(msgs, provider, modelId) {
   apiMsgs.push(...msgs);
   const isOSeries = usesOpenAIReasoningParameters(modelId);
   const reqBody = { model: modelId, messages: apiMsgs, tools: AGENTIC_WEB_TOOLS_OPENAI, tool_choice: 'auto', stream: false };
+  applyThinking(reqBody, provider);
   if (isOSeries) reqBody.max_completion_tokens = effectiveMaxTokens();
   else { reqBody.temperature = state.config.temperature; reqBody.max_tokens = effectiveMaxTokens(); }
-  if (['openai-direct', 'chatgpt'].includes(provider.type) && state.config.thinkingEnabled && isOpenAIDirectThinkingModel(modelId)) {
-    reqBody.reasoning_effort = { 1: 'low', 2: 'medium', 3: 'high' }[state.config.thinkingIntensity || 2];
-  }
   const extraHeaders = {};
   if (provider.type === 'openrouter') { extraHeaders['HTTP-Referer'] = window.location.origin; extraHeaders['X-Title'] = 'KI Connect NRW'; }
   if (provider.type === 'zhipu') extraHeaders['Accept-Language'] = 'en-US,en';
@@ -852,6 +934,7 @@ export async function callModelForAgenticWebTurn(msgs, provider, modelId) {
   const data = await res.json();
   const msg = data.choices && data.choices[0] && data.choices[0].message;
   if (!msg) throw new Error('Invalid response from the model.');
+  recordThinking(provider, modelId, msg, data.usage);
   const toolCalls = Array.isArray(msg.tool_calls)
     ? msg.tool_calls.map(tc => {
         let a = {}; try { a = JSON.parse(tc.function?.arguments || '{}'); } catch {}

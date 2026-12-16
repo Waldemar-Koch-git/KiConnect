@@ -1,6 +1,8 @@
 // Speech input & speech output (Web Speech API).
-import { state } from './core/state.js';
-import { sendMessage } from './chat/chat-send.js';
+import { focusedAgentProject, state } from './core/state.js';
+import { onAssistantReply, sendMessage } from './chat/chat-send.js';
+import { formatText, nodeToPlainText } from './chat/chat-render.js';
+import { onSessionLock } from './auth/accounts.js';
 import { autoResize } from './core/boot.js';
 import { boltonSubstitute, boltonT } from './core/bolton-i18n.js';
 import { deferUntilDomReady, makeToastFn, pollUntilReady, positionPanelNearAnchor } from './core/bolton-utils.js';
@@ -45,14 +47,21 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
   export function kicVoiceSetSetting(key, value) {
     vs[key] = value;
     saveSettings({ [key]: value });
-    if (key === 'dialogMode') updateDialogBadge();
+    if (key === 'dialogMode') {
+      updateDialogBadge();
+      document.getElementById('vsDialogChip')?.classList.toggle('active', !!value);
+      if (!value) {
+        stopStt();
+        stopTts();
+      }
+    }
   }
 
   // State
   let sttActive     = false;
   let ttsActive     = false;
   let ttsPaused     = false;
-  let dialogPending = false;
+  let dialogTurn = null;
   let btnMic, btnTts, btnTtsPause, btnVoiceSettings;
 
   // i18n helper. Core lookup/substitution logic lives in
@@ -266,11 +275,7 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
     dialogBadge.title     = t('voice.dialogStop');
     dialogBadge.textContent = '🎙️ Dialog';
     dialogBadge.addEventListener('click', function () {
-      vs.dialogMode = false;
-      saveSettings({ dialogMode: false });
-      updateDialogBadge();
-      stopStt();
-      stopTts();
+      kicVoiceSetSetting('dialogMode', false);
       showToast(t('voice.dialogStopped'));
     });
     var headerRight = document.querySelector('.header-right');
@@ -516,17 +521,8 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
     // Dialog mode
     var dialogChip = panel.querySelector('#vsDialogChip');
     dialogChip.addEventListener('click', function () {
-      vs.dialogMode = !vs.dialogMode;
-      dialogChip.classList.toggle('active', vs.dialogMode);
-      saveSettings({ dialogMode: vs.dialogMode });
-      updateDialogBadge();
-      if (vs.dialogMode) {
-        showToast(t('voice.dialogStarted'));
-      } else {
-        stopStt();
-        stopTts();
-        showToast(t('voice.dialogStopped'));
-      }
+      kicVoiceSetSetting('dialogMode', !vs.dialogMode);
+      showToast(t(vs.dialogMode ? 'voice.dialogStarted' : 'voice.dialogStopped'));
     });
 
     // Close
@@ -787,6 +783,7 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
         // is a real OS round-trip that would itself cause an audible gap.
         // Only arm it for non-local voices.
         function isLocalVoice() {
+          if (opts.localVoice) return true;
           try {
             var voices = speechSynthesis.getVoices();
             var match;
@@ -820,7 +817,10 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
           u.lang  = opts.lang;
           u.rate  = opts.rate;
           u.pitch = opts.pitch;
-          if (opts.voiceURI) {
+          if (opts.localVoice) {
+            u.voice = opts.localVoice;
+            u.lang = opts.localVoice.lang;
+          } else if (opts.voiceURI) {
             var match = speechSynthesis.getVoices().filter(function (v) { return v.voiceURI === opts.voiceURI; });
             if (match.length) u.voice = match[0];
           }
@@ -1442,22 +1442,30 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
   var currentSttSession = null;
 
   function toggleStt() {
-    if (sttActive) stopStt(); else startStt();
+    if (sttActive) {
+      stopStt();
+    } else {
+      if (_currentTtsController || dialogTurn) stopTts();
+      startStt();
+    }
   }
 
   function startStt() {
     var provider = vs.sttProvider || 'browser';
     if (!hasAudioProviderKey(provider)) { noKeyToast('🎤'); return; }
     var engine = sttEngines[provider] || sttEngines.browser;
+    var chatId = state.currentChatId;
 
     var ta = getTextarea();
     var base = ta ? ta.value : '';
+    var preview = null;
     if (ta) ta.dataset.voiceBase = base;
 
     if (provider !== 'browser' && ta) {
       // No streaming STT for HTTP providers → show a placeholder instead of
       // live interim text, replaced with the real transcript in onend().
-      ta.value = base + (base ? ' ' : '') + '⏺ ' + t('voice.recognizing');
+      preview = base + (base ? ' ' : '') + '⏺ ' + t('voice.recognizing');
+      ta.value = preview;
       if (typeof autoResize === 'function') autoResize(ta);
     }
 
@@ -1467,7 +1475,8 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
         var el = getTextarea();
         if (el) {
           var b = el.dataset.voiceBase || '';
-          el.value = b + (b && interim ? ' ' : '') + interim;
+          preview = b + (b && interim ? ' ' : '') + interim;
+          el.value = preview;
           if (typeof autoResize === 'function') autoResize(el);
         }
       },
@@ -1483,6 +1492,7 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
           if (typeof autoResize === 'function') autoResize(el);
           if (full && (vs.sttAutoSend || vs.dialogMode)) {
             setTimeout(function () {
+              if (state.currentChatId !== chatId || (!vs.sttAutoSend && !vs.dialogMode) || el.value !== full) return;
               if (typeof sendMessage === 'function') sendMessage();
               else { var sb = document.getElementById('sendBtn'); if (sb) sb.click(); }
             }, 150);
@@ -1493,7 +1503,13 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
         setMicState(false);
         currentSttSession = null;
         var el = getTextarea();
-        if (el) delete el.dataset.voiceBase;
+        if (el) {
+          if (preview !== null && el.value.startsWith(preview)) {
+            el.value = base + el.value.slice(preview.length);
+            if (typeof autoResize === 'function') autoResize(el);
+          }
+          delete el.dataset.voiceBase;
+        }
         if      (err === 'not-allowed' || err === 'mic-denied') showToast('🎤 ' + t('voice.micDenied'));
         else if (err === 'no-speech')                           showToast('🔇 ' + t('voice.noSpeech'));
         else if (err === 'no-key')                               noKeyToast('🎤');
@@ -1510,18 +1526,21 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
 
   // TTS (provider-agnostic entry points)
   var _currentTtsController = null;
+  var ttsGeneration = 0;
 
   function stopCurrentTtsController() {
-    if (_currentTtsController) { try { _currentTtsController.stop(); } catch (e) {} }
+    const controller = _currentTtsController;
     _currentTtsController = null;
+    ttsGeneration++;
+    if (controller) { try { controller.stop(); } catch (e) {} }
   }
 
   // Speaks `text` with the currently selected provider, routing
   // pause/resume/stop through that engine. Any playing TTS is stopped
   // first — only one thing reads aloud at a time.
-  function speakTextWithCurrentProvider(text, cbs) {
+  function speakTextWithCurrentProvider(text, cbs, project) {
     stopCurrentTtsController();
-    var provider = vs.ttsProvider || 'browser';
+    var provider = project ? 'browser' : vs.ttsProvider || 'browser';
     if (!hasAudioProviderKey(provider)) {
       noKeyToast('🔊');
       if (cbs.onerror) cbs.onerror('no-key');
@@ -1529,11 +1548,42 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
     }
     var engine = ttsEngines[provider] || ttsEngines.browser;
     var opts = { lang: vs.sttLang, rate: vs.ttsRate, pitch: vs.ttsPitch, voiceURI: vs.ttsVoice };
-    _currentTtsController = engine.speak(text, opts, {
-      onstart: function () { if (cbs.onstart) cbs.onstart(); },
-      onend:   function () { _currentTtsController = null; if (cbs.onend) cbs.onend(); },
-      onerror: function (err) { _currentTtsController = null; ttsErrorToast(provider, err); if (cbs.onerror) cbs.onerror(err); },
+    if (project) {
+      // Project answers may include file contents. Bind an explicit local
+      // voice so the browser cannot use a network or separate TTS provider.
+      const local = window.speechSynthesis?.getVoices().filter(voice => voice.localService) || [];
+      const lang = opts.lang?.toLowerCase();
+      opts.localVoice = local.find(voice => voice.voiceURI === opts.voiceURI) ||
+        local.find(voice => voice.lang.toLowerCase() === lang) ||
+        local.find(voice => voice.lang.toLowerCase().split('-')[0] === lang?.split('-')[0]) ||
+        local.find(voice => voice.default) || local[0];
+      if (!opts.localVoice) {
+        showToast('🔇 ' + t('voice.ttsUnavailable'));
+        cbs.onerror?.('unavailable');
+        return null;
+      }
+    }
+    const generation = ttsGeneration;
+    let finished = false;
+    const controller = engine.speak(text, opts, {
+      onstart: function () {
+        if (generation === ttsGeneration && !finished) cbs.onstart?.();
+      },
+      onend: function () {
+        if (generation !== ttsGeneration || finished) return;
+        finished = true;
+        _currentTtsController = null;
+        cbs.onend?.();
+      },
+      onerror: function (err) {
+        if (generation !== ttsGeneration || finished) return;
+        finished = true;
+        _currentTtsController = null;
+        ttsErrorToast(provider, err);
+        cbs.onerror?.(err);
+      },
     });
+    if (generation === ttsGeneration && !finished) _currentTtsController = controller;
     return _currentTtsController;
   }
 
@@ -1573,40 +1623,46 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
   }
 
   function toggleTts() {
-    if (ttsActive) stopTts(); else speakLastAssistantMessage(null);
+    if (_currentTtsController) stopTts(); else speakLastAssistantMessage();
   }
 
   function stopTts() {
+    cancelDialogTurn();
     stopCurrentTtsController();
     syncTtsUi('idle', null);
-    dialogPending = false;
   }
 
-  function getLastAssistantText() {
-    var rows = document.querySelectorAll('.message-row.ai');
-    if (!rows.length) return '';
-    var bubble = rows[rows.length - 1].querySelector('.bubble');
+  function getSpeechText(bubble) {
     if (!bubble) return '';
     var clone = bubble.cloneNode(true);
     // .math-inline/.math-block hold raw LaTeX (even typeset output can
     // carry it in assistive-MathML), which garbles TTS and can abort
     // Chrome network voices — strip formulas like code blocks already are.
-    clone.querySelectorAll('pre, code, .code-block, .thinking-block, details, .token-badge, .math-inline, .math-block').forEach(function (el) { el.remove(); });
-    return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+    clone.querySelectorAll('pre, code, .code-block, .thinking-block, details, .token-badge, .bubble-voice-controls, .math-inline, .math-block, .agent-trace-static, .agent-security-event').forEach(function (el) { el.remove(); });
+    return nodeToPlainText(clone)
+      .replace(/[#*0-9]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Emoji_Presentation}][\uFE0E\uFE0F]?\p{Emoji_Modifier}*(?:\u200D[\p{Extended_Pictographic}\p{Emoji_Presentation}][\uFE0E\uFE0F]?\p{Emoji_Modifier}*)*(?:[\u{E0020}-\u{E007E}]+\u{E007F})?/gu, ' ')
+      .replace(/(?<![\p{L}\p{N}:])(?:[:;=8][-^']?[)(DPpOo/\\|*]|[xX]D|<3|\^_\^|T_T|-_-)(?![\p{L}\p{N}/])/gu, ' ')
+      .replace(/\s+/g, ' ').trim();
   }
 
-  function speakLastAssistantMessage(onEnd) {
-    var text = getLastAssistantText();
+  function speakLastAssistantMessage() {
+    const rows = document.querySelectorAll('.message-row.ai');
+    const row = rows[rows.length - 1];
+    var text = getSpeechText(row?.querySelector('.bubble:not(.streaming)'));
     if (!text) {
       showToast(t('voice.noReply'));
       return;
     }
-    var ctrl = speakTextWithCurrentProvider(text, {
+    cancelDialogTurn();
+    speakAssistantText(text, !!(row?.hasAttribute('data-project-content') || focusedAgentProject()));
+  }
+
+  function speakAssistantText(text, project, onEnd, onError) {
+    speakTextWithCurrentProvider(text, {
       onstart: function () { syncTtsUi('playing', null); },
-      onend:   function () { syncTtsUi('idle', null); if (typeof onEnd === 'function') onEnd(); },
-      onerror: function () { syncTtsUi('idle', null); dialogPending = false; },
-    });
-    if (!ctrl) syncTtsUi('idle', null);
+      onend:   function () { syncTtsUi('idle', null); onEnd?.(); },
+      onerror: function () { syncTtsUi('idle', null); onError?.(); },
+    }, project);
   }
 
   // Bubble TTS: mirrors the main input-row control — a 🔊 button that
@@ -1638,26 +1694,16 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
     }
   }
 
-  function getBubbleText(voiceCtrlEl) {
-    var bubble = voiceCtrlEl.closest('.bubble-wrap') && voiceCtrlEl.closest('.bubble-wrap').querySelector('.bubble');
-    if (!bubble) return '';
-    var clone = bubble.cloneNode(true);
-    // See the matching comment in getLastAssistantText() above — same
-    // reasoning applies to the per-bubble 🔊 button.
-    clone.querySelectorAll('pre, code, .code-block, .thinking-block, details, .token-badge, .bubble-voice-controls, .math-inline, .math-block').forEach(function (el) { el.remove(); });
-    return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
-  }
-
   function speakBubble(voiceCtrlEl) {
-    var text = getBubbleText(voiceCtrlEl);
+    var text = getSpeechText(voiceCtrlEl.closest('.bubble-wrap')?.querySelector('.bubble'));
     if (!text) { showToast(t('voice.noTextToRead')); return; }
 
-    var ctrl = speakTextWithCurrentProvider(text, {
+    cancelDialogTurn();
+    speakTextWithCurrentProvider(text, {
       onstart: function () { syncTtsUi('playing', voiceCtrlEl); },
       onend:   function () { syncTtsUi('idle', null); },
       onerror: function () { syncTtsUi('idle', null); },
-    });
-    if (!ctrl) syncTtsUi('idle', null);
+    }, !!(voiceCtrlEl.closest('[data-project-content]') || focusedAgentProject()));
   }
 
   function hookBubbleVoiceControls() {
@@ -1695,50 +1741,38 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
     });
   }
 
-  // Dialog mode: watches the chat, and as soon as a new AI bubble is
-  // complete, reads it aloud and restarts the microphone afterwards.
-  function hookDialogMode() {
-    var messagesEl = document.getElementById('messages');
-    if (!messagesEl) return;
+  function cancelDialogTurn() {
+    if (dialogTurn) clearTimeout(dialogTurn.listenTimer);
+    dialogTurn = null;
+  }
 
-    var observer = new MutationObserver(function () {
-      if (!vs.dialogMode || dialogPending) return;
+  function speakDialogReply(chatId, content, project) {
+    if (!vs.dialogMode) return;
+    const bubble = document.createElement('div');
+    project = project || !!focusedAgentProject();
+    bubble.innerHTML = formatText(content, project);
+    const text = getSpeechText(bubble);
 
-      // Check: no typing indicator present
-      if (messagesEl.querySelector('.message-row.typing')) return;
-
-      var rows = messagesEl.querySelectorAll('.message-row.ai');
-      if (!rows.length) return;
-
-      var lastRow = rows[rows.length - 1];
-      if (lastRow.dataset.voiceRead) return;  // already handled
-
-      var bubble = lastRow.querySelector('.bubble');
-      if (!bubble || !bubble.textContent.trim()) return;
-
-      // Mark as read
-      lastRow.dataset.voiceRead = '1';
-      dialogPending = true;
-
-      setTimeout(function () {
-        speakLastAssistantMessage(function () {
-          dialogPending = false;
-          // If dialog still active: listen again
-          if (vs.dialogMode) {
-            setTimeout(startStt, 500);
-          }
-        });
-      }, 700);
-    });
-
-    observer.observe(messagesEl, { childList: true, subtree: true, characterData: true });
+    cancelDialogTurn();
+    const turn = { listenTimer: null };
+    dialogTurn = turn;
+    const listenAgain = () => {
+      if (dialogTurn !== turn) return;
+      turn.listenTimer = setTimeout(() => {
+        if (dialogTurn !== turn) return;
+        cancelDialogTurn();
+        if (vs.dialogMode && state.currentChatId === chatId && !currentSttSession) startStt();
+      }, 500);
+    };
+    if (text) speakAssistantText(text, project, listenAgain, cancelDialogTurn);
+    else listenAgain();
   }
 
   function hookSendStop() {
     var sendBtn = document.getElementById('sendBtn');
     if (!sendBtn) return;
     sendBtn.addEventListener('click', function () {
-      if (ttsActive) stopTts();
+      if (_currentTtsController || dialogTurn) stopTts();
     }, true);
   }
 
@@ -1749,12 +1783,16 @@ import { onLanguageChange, openTuningPanel, toast as hostToast } from './ui/misc
       injectButtons();
       buildVoiceSettingsPanel();
       hookSendStop();
-      hookDialogMode();
+      onAssistantReply(speakDialogReply);
       hookBubbleVoiceControls();
     });
   }
 
   deferUntilDomReady(init, 300);
+  onSessionLock(() => {
+    stopStt();
+    stopTts();
+  });
 
   window.addEventListener('resize', function () {
     var panel = document.getElementById('voiceSettingsPanel');

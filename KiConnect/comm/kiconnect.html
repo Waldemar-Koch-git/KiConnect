@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="X-Content-Type-Options" content="nosniff">
   <meta name="referrer" content="no-referrer">
-  <title>AI✨ Chat/Agent (4.1.0)</title>
+  <title>AI✨ Chat/Agent (4.2.0)</title>
   <link rel="stylesheet" href="kiconnect.css">
   <!-- Local render dependencies in _render/ (offline): MathJax 4.1.2, marked, DOMPurify, PDF.js. -->
   <!-- MathJax 4.1.2 config (must load BEFORE tex-chtml.js) -->
@@ -563,14 +563,26 @@
   <select class="model-select" id="modelSelector">
     <option value="" data-i18n="js.selectModel">— Open settings —</option>
   </select>
-  <div class="thinking-group" id="thinkingGroup" style="display:none;">
-    <div class="thinking-toggle" id="thinkingToggle" title="" data-i18n="header.thinkingTitle" data-i18n-attr="title">
-      <span class="brain-icon">🧠</span>
-      <span data-i18n="thinking.toggle">Think</span>
+  <div class="thinking-group" id="thinkingGroup">
+    <div class="thinking-picker">
+      <button type="button" class="thinking-toggle" id="thinkingToggle" disabled aria-haspopup="menu" aria-expanded="false" aria-controls="thinkingMenu" data-i18n="thinking.serverHint" data-i18n-attr="title">
+        <span class="brain-icon" aria-hidden="true">🧠</span>
+        <span id="thinkingLabel" data-i18n="thinking.toggle">Think</span>
+        <span class="thinking-value" id="thinkingValue" data-i18n="thinking.server">Server default</span>
+        <span id="thinkingObserved" hidden data-i18n="thinking.observed" data-i18n-attr="title">✓</span>
+      </button>
+      <div id="thinkingMenu" class="thinking-menu" role="menu" aria-labelledby="thinkingLabel" hidden>
+        <button type="button" role="menuitemradio" tabindex="-1" value="default" data-i18n="thinking.server">Server default</button>
+        <button type="button" role="menuitemradio" tabindex="-1" value="none" data-i18n="thinking.off">Off</button>
+        <button type="button" role="menuitemradio" tabindex="-1" value="on" data-i18n="thinking.on" hidden>On</button>
+        <button type="button" role="menuitemradio" tabindex="-1" value="low" data-i18n="thinking.low">Low</button>
+        <button type="button" role="menuitemradio" tabindex="-1" value="medium" data-i18n="thinking.medium">Medium</button>
+        <button type="button" role="menuitemradio" tabindex="-1" value="high" data-i18n="thinking.high">High</button>
+      </div>
     </div>
     <div class="thinking-intensity" id="thinkingIntensity">
       <label id="thinkingIntensityLabel" data-i18n="thinking.budget">Budget</label>
-      <input type="range" id="thinkingIntensitySlider" min="1" max="3" step="1" value="2">
+      <input type="range" id="thinkingIntensitySlider" min="1024" max="32000" step="256" value="8000" aria-labelledby="thinkingIntensityLabel">
       <span class="intensity-val" id="thinkingIntensityVal">medium</span>
     </div>
   </div>
@@ -639,8 +651,8 @@
       <div class="drop-overlay-icon">📂</div>
       <div class="drop-overlay-text" data-i18n="input.dropText">Drop file here</div>
     </div>
+    <div id="printChatTitle"></div>
     <div class="messages" id="messages">
-      <div id="printChatTitle"></div>
       <div class="empty-state" id="emptyState">
         <div class="empty-icon">.✦ ݁˖</div>
         <h2 data-i18n="empty.title">Ready to chat</h2>
@@ -649,6 +661,7 @@
       </div>
     </div>
     <div class="input-zone">
+      <div class="chat-clarification" id="chatClarification" aria-live="polite" hidden></div>
       <div class="attachment-row" id="attachmentRow"></div>
       <div class="input-box">
         <textarea id="messageInput" rows="1"

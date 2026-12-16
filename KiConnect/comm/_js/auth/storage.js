@@ -64,9 +64,11 @@ export async function _storeListKeys(accountId) {
   }
 }
 
-export async function _storeDeleteAccountDir(accountId) {
-  if (!state._storeAvailable) return;
-  try { await fetch(`${_STORE_BASE}/${accountId}`, { method: 'DELETE' }); } catch {}
+export async function _storeDeleteAccountDir(accountId, headers) {
+  try {
+    const res = await fetch(`${_STORE_BASE}/${accountId}`, { method: 'DELETE', headers });
+    return res.ok;
+  } catch { return false; }
 }
 
 export async function _registryGet() {

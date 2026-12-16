@@ -25,10 +25,13 @@ window.addEventListener('storage', event => {
 });
 
 const state = new URL(location.href).searchParams.get('state');
+history.replaceState(null, '', location.pathname);
 async function syncLanguage() {
   if (!state) return;
   try {
-    const response = await fetch('/auth/callback-language?state=' + encodeURIComponent(state), { cache: 'no-store' });
+    const response = await fetch('/auth/callback-language', {
+      cache: 'no-store', headers: { 'X-KiConnect-Attempt': state },
+    });
     if (response.status === 404) return;
     if (response.ok) {
       const result = await response.json();

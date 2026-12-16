@@ -18,6 +18,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
+from agent_policy import CLARIFICATION_TOOL
+
 AUTH = 'https://auth.openai.com'
 API = 'https://api.openai.com/v1'
 NAMESPACE = 'kiconnect'
@@ -198,12 +200,21 @@ def completed_response(event, output_items):
     return response
 
 
-def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lock, data_dir, atomic_write):
+def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lock, data_dir, atomic_write,
+                     check_agent_transfer=None):
     # Same lock as account rekey/deletion: never persist using a superseded AES key.
     lock = store_lock
     pending = {}
 
+    def cancel_session(token):
+        with lock:
+            for state, attempt in list(pending.items()):
+                if attempt['session_token'] == token:
+                    del pending[state]
+
     def registry(sess):
+        if sess.get('retired'):
+            raise ConnectionError('chatgpt.locked', 401)
         return load_registry(sess, 'chatgpt_connections', 'connections')
 
     def persist(sess, data):
@@ -262,7 +273,7 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
             if language in LANGUAGES:
                 with lock:
                     for attempt in pending.values():
-                        if attempt['account_id'] == sess['accountId']:
+                        if attempt['session_token'] == request.headers['X-Agent-Session']:
                             attempt['language'] = language
             try:
                 return fn(sess, *args, **kwargs)
@@ -279,7 +290,7 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
                 if pending[key]['expires'] < now:
                     pending.pop(key, None)
             record = connection(registry(sess), pid)
-            attempts = [a for a in pending.values() if a['account_id'] == sess['accountId'] and a['pid'] == pid]
+            attempts = [a for a in pending.values() if a['session_token'] == request.headers['X-Agent-Session'] and a['pid'] == pid]
             error = next((a.get('error') for a in attempts if a.get('error')), None)
             return {'connection': public(record) if record else None, 'error': error,
                     'pending': any(not a.get('done') for a in attempts)}
@@ -318,14 +329,21 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
                       'scope': 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct',
                       'resource': API, 'state': state, 'nonce': nonce, 'code_challenge_method': 'S256',
                       'code_challenge': _b64(hashlib.sha256(verifier.encode()).digest())}
-            if record:
-                if record.get('id_token'):
-                    params['id_token_hint'] = record['id_token']
-                if record.get('email'):
-                    params['login_hint'] = record['email']
-            else:
+            if not record:
                 params['agent_name_hint'] = 'KiConnect'
             return {'url': AUTH + '/api/accounts/authorize?' + urlencode(params)}
+
+    @app.route('/chatgpt/<pid>/cancel', methods=['POST'])
+    @authed
+    def cancel(sess, pid):
+        # A late cancel from the editor must never cancel a newer login.
+        state = request.headers.get('X-KiConnect-Attempt', '')
+        with lock:
+            attempt = pending.get(state)
+            if (attempt and attempt['session_token'] == request.headers['X-Agent-Session']
+                    and attempt['pid'] == pid and not attempt.get('done')):
+                del pending[state]
+        return {'ok': True}
 
     def callback_page(message, language='en'):
         from html import escape
@@ -341,7 +359,7 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
         # Only a language code is public here, protected by the short-lived,
         # unpredictable OAuth state. Credentials and account details stay private.
         with lock:
-            attempt = pending.get(request.args.get('state', ''))
+            attempt = pending.get(request.headers.get('X-KiConnect-Attempt', ''))
             if not attempt or attempt['expires'] < time.time():
                 return Response(status=404, headers={'Cache-Control': 'no-store'})
             return Response(json.dumps({'language': attempt.get('language', 'en')}),
@@ -350,14 +368,15 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
     @app.route('/auth/callback', methods=['GET'])
     def callback():
         attempt = None
+        state = request.args.get('state', '')
         try:
             with lock:
-                attempt = pending.get(request.args.get('state', ''))
+                attempt = pending.get(state)
                 if attempt and attempt.get('succeeded') and attempt['expires'] >= time.time():
                     return callback_page('chatgpt.callbackAlready', attempt.get('language', 'en'))
-                if not attempt or attempt.get('done') or attempt['expires'] < time.time():
-                    raise ConnectionError('chatgpt.invalidAttempt')
-                attempt['done'] = True  # One-time consumption, including failed attempts.
+                if not attempt or attempt.get('used') or attempt['expires'] < time.time():
+                    return callback_page('chatgpt.invalidAttempt')
+                attempt['used'] = True  # Consume before doing any network I/O.
                 # Lookup the original unlocked session without keeping its encryption key in OAuth state.
                 with app.test_request_context(headers={'X-Agent-Session': attempt['session_token']}):
                     sess = session_lookup()
@@ -371,10 +390,18 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
                 code = request.args.get('code')
                 if not code:
                     raise ConnectionError('chatgpt.code')
-                tokens = _json_remote(_remote('POST', AUTH + '/api/accounts/oauth/token', data={
-                    'grant_type': 'authorization_code', 'client_id': client_id, 'code': code,
-                    'code_verifier': attempt['verifier'], 'redirect_uri': attempt['redirect'], 'resource': API}))
-                identity = _verify_identity(tokens.get('id_token', ''), client_id, attempt['nonce'])
+            # Lock, rekey, cancel and logout must remain possible while the
+            # provider responds. Recheck ownership before persisting anything.
+            tokens = _json_remote(_remote('POST', AUTH + '/api/accounts/oauth/token', data={
+                'grant_type': 'authorization_code', 'client_id': client_id, 'code': code,
+                'code_verifier': attempt['verifier'], 'redirect_uri': attempt['redirect'], 'resource': API}))
+            identity = _verify_identity(tokens.get('id_token', ''), client_id, attempt['nonce'])
+            with lock:
+                if pending.get(state) is not attempt or attempt['expires'] < time.time():
+                    raise ConnectionError('chatgpt.invalidAttempt')
+                with app.test_request_context(headers={'X-Agent-Session': attempt['session_token']}):
+                    if session_lookup() is not sess:
+                        raise ConnectionError('chatgpt.locked')
                 data = registry(sess)
                 record = connection(data, attempt['pid'])
                 if record and record.get('subject') != identity['sub']:
@@ -384,19 +411,22 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
                     data['connections'].append(record)
                 record['email'] = identity.get('email', '')
                 save_tokens(record, tokens)
-                persist(sess, data)
                 if 'chatgpt.tokens.use.direct' not in record.get('scopes', []):
                     raise ConnectionError('chatgpt.plan')
+                persist(sess, data)
                 message = 'chatgpt.callbackSuccess'
                 attempt['succeeded'] = True
         except ConnectionError as error:
             message = error.payload()
-            if attempt:
-                attempt['error'] = message
         except Exception:
             message = 'chatgpt.callbackFailed'
+        with lock:
             if attempt:
-                attempt['error'] = message
+                attempt['done'] = True
+                attempt.pop('verifier', None)
+                attempt.pop('nonce', None)
+                if not attempt.get('succeeded'):
+                    attempt['error'] = message
         return callback_page(message, attempt.get('language', 'en') if attempt else 'en')
 
     @app.route('/chatgpt/<pid>/logout', methods=['POST'])
@@ -445,6 +475,12 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
         body = request.get_json(silent=True)
         if not isinstance(body, dict) or not isinstance(body.get('model'), str) or not isinstance(body.get('messages'), list):
             raise ConnectionError('chatgpt.invalidChat')
+        if check_agent_transfer:
+            from agent_runs import Denied
+            try:
+                check_agent_transfer(API + '/responses', body, request.path)
+            except Denied as exc:
+                raise ConnectionError('chatgpt.invalidChat', exc.status) from None
         upstream = _remote('POST', API + '/responses', json=responses_body(body), stream=True, timeout=(10, 180),
                            headers={'Authorization': 'Bearer ' + access(sess, pid), 'Content-Type': 'application/json'})
         if not upstream.ok:
@@ -467,6 +503,9 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
             finally:
                 upstream.close()
 
+        offers_clarification = any(tool.get('function', {}).get('name') == CLARIFICATION_TOOL['name']
+                                   for tool in body.get('tools', []))
+
         def stream():
             try:
                 emitted = ''
@@ -479,14 +518,20 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
                         output_items.append(event['item'])
                     elif event['type'] == 'response.completed':
                         result = completion(completed_response(event, output_items))
-                        final_text = result['choices'][0]['message']['content']
+                        message = result['choices'][0]['message']
+                        final_text = message['content']
                         # Some streams provide final text without all deltas.
                         # Send only the missing suffix, avoiding duplicate text.
                         if final_text.startswith(emitted) and len(final_text) > len(emitted):
                             yield 'data: ' + json.dumps({'choices': [{'delta': {'content': final_text[len(emitted):]}}]}) + '\n\n'
-                        if not final_text.strip():
+                        calls = [{'index': i, **call} for i, call in enumerate(message['tool_calls'])
+                                 if offers_clarification and call['function']['name'] == CLARIFICATION_TOOL['name']]
+                        if calls:
+                            yield 'data: ' + json.dumps({'choices': [{'delta': {'tool_calls': calls}}]}) + '\n\n'
+                        if not final_text.strip() and not calls:
                             raise ConnectionError('chatgpt.toolWithoutText', 502)
-                        yield 'data: ' + json.dumps({'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': result['usage']}) + '\n\n'
+                        finish_reason = 'tool_calls' if calls else 'stop'
+                        yield 'data: ' + json.dumps({'choices': [{'delta': {}, 'finish_reason': finish_reason}], 'usage': result['usage']}) + '\n\n'
                         yield 'data: [DONE]\n\n'
                         return
                     elif event['type'] in ('response.failed', 'response.incomplete', 'error'):
@@ -498,6 +543,8 @@ def register_chatgpt(app, session_lookup, load_registry, save_registry, store_lo
             finally:
                 upstream.close()
         return Response(stream(), content_type='text/event-stream', headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+    return cancel_session
 
 
 def re_valid_id(value):

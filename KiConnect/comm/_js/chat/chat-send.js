@@ -1,4 +1,8 @@
+import { renderThinkingBlock, splitThinking, transferThinkingView } from './thinking-block.js';
+import { clarificationInstruction, extractClarification, recoverMessageClarification, renderClarification } from './clarification.js';
+import { anthropicClarificationTool, clarificationStream, nativeToolsRejected, openAIClarificationTool } from './clarification-tool.js';
 import { providerReady, providerAuthHeaders, providerRequestBody, createChatgptError, providerResponseError } from '../providers/chatgpt-auth.js';
+import { reasoningText } from '../providers/compat-effort.js';
 import { _pullBackForOpenBlock } from '../auth/accounts.js';
 import { save } from '../auth/storage.js';
 import { _runStreamAndAttach, buildAttachmentContent, clearAttachments, renderAttachments } from './chat-attachments.js';
@@ -9,11 +13,24 @@ import { bt, btf, t, tf } from '../core/i18n.js';
 import { state } from '../core/state.js';
 import { buildKbAugmentedContent, buildKbSourcesRow, kbClearActiveSelection, kbRetrieveForQuery } from '../db.js';
 import { getProviderEndpoint, openProviderPanel, proxyUrl } from '../providers/provider-crud.js';
-import { _stripStoredThinking, callModelForAgenticWebTurn, effectiveMaxTokens, isAdaptiveThinkingModel, isMistralAdjustableThinkingModel, isTemperatureSupported, isThinkingCapable, isThinkingCapableForProvider, providerForModel, splitModelId, usesOpenAIReasoningParameters, usesTokenBudget } from '../providers/provider-models.js';
+import { callModelForAgenticWebTurn, effectiveMaxTokens, applyThinking, isTemperatureSupported, recordThinking, providerForModel, splitModelId, usesOpenAIReasoningParameters } from '../providers/provider-models.js';
 import { getMaxImageStorageBytes, openSettings, setStatus, toast } from '../ui/misc-ui.js';
 import { buildLinkedPageAugmentedContent, buildWebAugmentedContent, extractReadableHttpUrls, fetchLinkedPage, fetchLinkedPagesFromText, performWebSearch, renderDetectedLinks, shouldAutoWebSearch, shouldUseWebSearch, updateWebSearchButton, webEngineNeedsKey } from '../websearch/web-search.js';
 
 export const activeRuns = new Map();
+
+var assistantReplyListeners;
+export function onAssistantReply(listener) {
+  (assistantReplyListeners || (assistantReplyListeners = [])).push(listener);
+}
+
+export function notifyAssistantReply(chat, content, project = false) {
+  if (chat !== currentChat() || !content?.trim()) return;
+  for (const listener of assistantReplyListeners || []) {
+    try { listener(chat.id, content, project); }
+    catch (error) { console.error('[Chat] Assistant reply listener failed:', error); }
+  }
+}
 
 export function _makeRunId(chatId) {
   return `${chatId || state.currentChatId || 'x'}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -44,15 +61,17 @@ export function runsForChat(chatId) {
   return [...activeRuns.values()].filter(r => r.chatId === chatId && r.status === 'running');
 }
 
-export function syncComposerStreamingUI() {
-  setSendMode(isChatStreaming(state.currentChatId) ? 'stop' : 'send');
+export function syncComposerStreamingUI(lastMessage) {
+  const chat = currentChat();
+  if (lastMessage === undefined && chat) lastMessage = getActivePath(chat).at(-1);
+  const streaming = isChatStreaming(state.currentChatId);
+  setSendMode(streaming ? 'stop' : 'send');
+  renderClarification(!streaming && lastMessage?.role === 'assistant' ? lastMessage._clarification : undefined, t);
 }
 
 export let AUTO_SCROLL_DURING_STREAM = false;
 
-export const OAI_EFFORT = { 1: 'low', 2: 'medium', 3: 'high' };
 
-export const CLAUDE_BUDGET = { 1: 2000, 2: 8000, 3: 20000 };
 
 export function _buildLiveRunBubble(run) {
   const pureModelId = splitModelId(run.model || '').modelId || run.model || '';
@@ -72,7 +91,7 @@ export function _buildLiveRunBubble(run) {
   const bubble = document.createElement('div'); bubble.className = 'bubble streaming';
   wrap.appendChild(bubble);
   div.appendChild(avatarCol); div.appendChild(wrap);
-  renderStreamingBubble(bubble, run.thinkingText || '', run.text ? _stripStoredThinking(run.text) : '');
+  renderStreamingBubble(bubble, run.thinkingText || '', run.text || '', run);
   return div;
 }
 
@@ -114,6 +133,7 @@ export function _buildBattleTileGridRow(msg, idx) {
 
   const chat = currentChat();
   msg._siblings.forEach((sibling, i) => {
+    recoverMessageClarification(sibling);
     const tile = document.createElement('div');
     tile.className = 'battle-tile';
     tile.dataset.siblingIdx = i;
@@ -135,6 +155,7 @@ export function _buildBattleTileGridRow(msg, idx) {
     if (run) { statusSpan.textContent = bt('battle.generating'); statusSpan.classList.add('live'); }
     else if (sibling._pending) { statusSpan.textContent = bt('battle.pending'); }
     else if (sibling.error) { statusSpan.textContent = '⚠️'; statusSpan.classList.add('error'); }
+    else if (sibling._aborted) { statusSpan.textContent = bt('battle.aborted'); }
     else { statusSpan.textContent = '✓'; statusSpan.classList.add('done'); }
     header.appendChild(statusSpan);
     tile.appendChild(header);
@@ -148,9 +169,11 @@ export function _buildBattleTileGridRow(msg, idx) {
       // pre-fill with whatever the registry has accumulated so far —
       // same reattach pattern as _buildLiveRunBubble(), scoped to one tile.
       run.bubbleEl = bubble;
-      renderStreamingBubble(bubble, run.thinkingText || '', run.text ? _stripStoredThinking(run.text) : '');
-    } else if (sibling.content) {
-      bubble.innerHTML = formatText(sibling.content);
+      renderStreamingBubble(bubble, run.thinkingText || '', run.text || '', run);
+    } else if (sibling.content || sibling._thinking) {
+      const answer = sibling._thinking ? sibling : splitThinking(sibling.content);
+      bubble.innerHTML = formatText(answer.content);
+      renderThinkingBlock(bubble, sibling, answer._thinking, tf);
     } else {
       bubble.innerHTML = `<em style="color:var(--muted)">${escHtml(bt('battle.pending'))}</em>`;
     }
@@ -161,6 +184,7 @@ export function _buildBattleTileGridRow(msg, idx) {
     const winBtn = document.createElement('button');
     winBtn.className = 'battle-winner-btn';
     winBtn.textContent = bt('battle.chooseWinner');
+    winBtn.disabled = sibling._pending || !!sibling.error;
     winBtn.addEventListener('click', () => chooseBattleWinner(idx, i));
     footer.appendChild(winBtn);
     tile.appendChild(footer);
@@ -176,7 +200,7 @@ export function chooseBattleWinner(idx, siblingIdx) {
   const chat = currentChat(); if (!chat) return;
   const path = getActivePath(chat);
   const msg = path[safeIdx(idx)]; if (!msg || !msg._siblings) return;
-  const variant = msg._siblings[siblingIdx]; if (!variant) return;
+  const variant = msg._siblings[siblingIdx]; if (!variant || variant._pending || variant.error) return;
   msg._siblingIdx = siblingIdx;
   msg._winnerChosen = true;
   applySiblingVariant(msg, variant);
@@ -264,12 +288,11 @@ export function _splitStableTail(text) {
 
 export const _streamStableCache = new WeakMap();
 
-export function renderStreamingBubble(bubbleEl, thinkingText, assistantText) {
+export function renderStreamingBubble(bubbleEl, thinkingText, assistantText, owner = bubbleEl) {
   let stableEl = bubbleEl.querySelector('.msg-stable');
   let tailEl = bubbleEl.querySelector('.msg-tail');
   if (!stableEl) {
     bubbleEl.innerHTML =
-      '<div class="msg-thinking" style="display:contents"></div>' +
       '<div class="msg-stable" style="display:contents"></div>' +
       '<div class="msg-tail" style="display:contents"></div>';
     stableEl = bubbleEl.querySelector('.msg-stable');
@@ -277,12 +300,7 @@ export function renderStreamingBubble(bubbleEl, thinkingText, assistantText) {
     _streamStableCache.set(bubbleEl, { len: 0 });
   }
 
-  const thinkEl = bubbleEl.querySelector('.msg-thinking');
-  if (thinkEl) {
-    thinkEl.innerHTML = thinkingText
-      ? `<details class="thinking-block" style="margin-bottom:8px;"><summary style="cursor:pointer;font-size:12px;font-family:'IBM Plex Mono',monospace;color:var(--accent2);opacity:0.8;">${tf('js.thinkingBlock', { n: thinkingText.length })}</summary><pre style="font-size:11px;color:var(--muted);white-space:pre-wrap;margin-top:6px;padding:8px;background:#0a0c10;border-radius:6px;">${escHtml(thinkingText)}</pre></details>`
-      : '';
-  }
+  renderThinkingBlock(bubbleEl, owner, thinkingText, tf);
 
   const { stable, tail } = _splitStableTail(assistantText || '');
   const cached = _streamStableCache.get(bubbleEl) || { len: 0 };
@@ -329,12 +347,9 @@ export function _finalizeStreamingBubble(bubbleEl, assistantText) {
   typesetMath(bubbleEl);
 }
 
-export function _streamStoredText(thinkingText, assistantText) {
-  return (thinkingText ? `<thinking>\n${thinkingText}\n</thinking>\n\n` : '') + (assistantText || '');
-}
 
-export function _finishLiveStreamUI() {
-  document.querySelectorAll('.bubble.streaming').forEach(b => b.classList.remove('streaming'));
+export function _finishLiveStreamUI(run) {
+  _runBubbleEl(run)?.querySelector('.bubble')?.classList.remove('streaming');
 }
 
 // ── Shared streaming helpers ────────────────────────────────────────────
@@ -380,38 +395,22 @@ function _moveTypingDotsToBubble(typingId, aiEl) {
   removeTyping(typingId);
 }
 
-function _isKiConnectProvider(provider) {
-  return provider.type === 'kiconnect-nrw' ||
-    (provider.type === 'openai-compat' && (provider.serverUrl || '').includes('kiconnect.nrw'));
+// The user may have switched away and back while waiting for HTTP headers.
+function attachStreamRow(run, typingId) {
+  if (state.currentChatId !== run.chatId) return;
+  run.bubbleEl = _runBubbleEl(run) || appendEmptyAI(run.model, run.runId);
+  _moveTypingDotsToBubble(typingId, run.bubbleEl);
 }
 
 // Anthropic /v1/messages request body.
-function _buildAnthropicBody(modelId, messages) {
-  const body = { model: modelId, max_tokens: effectiveMaxTokens(), stream: true, messages };
+function _buildAnthropicBody(modelId, messages, provider) {
+  const body = { model: modelId, max_tokens: effectiveMaxTokens(modelId), stream: true, messages };
   // temperature unsupported on Claude 4+ — omit entirely for those.
   if (isTemperatureSupported(modelId)) {
     body.temperature = state.config.temperature;
   }
-  // profilesEnabled is the global Agent-Profiles/Persona master switch
-  // (default off, see core/state.js). Off means the field is skipped
-  // entirely rather than sent empty — saves the system-prompt tokens on
-  // every single request while disabled.
-  if (state.config.profilesEnabled && state.config.systemPrompt) body.system = [{ type: 'text', text: state.config.systemPrompt, cache_control: { type: 'ephemeral', ttl: '1h' } }];
-  if (state.config.thinkingEnabled && isThinkingCapable(modelId)) {
-    if (isAdaptiveThinkingModel(modelId)) {
-      // Claude 4+: adaptive thinking via output_config.effort
-      const effortMap = { 1: 'low', 2: 'medium', 3: 'high' };
-      body.thinking = { type: 'adaptive' };
-      body.output_config = { effort: effortMap[state.config.thinkingIntensity || 2] };
-      delete body.temperature; // must not be sent for adaptive thinking
-    } else {
-      // Claude 3.7/3.5: enabled + budget_tokens
-      const budget = usesTokenBudget(modelId) ? (state.config.thinkingBudget || 8000) : CLAUDE_BUDGET[state.config.thinkingIntensity || 2];
-      body.thinking = { type: 'enabled', budget_tokens: budget };
-      body.temperature = 1; // required to be exactly 1 for legacy thinking
-      body.max_tokens = Math.max(body.max_tokens, budget + 2000);
-    }
-  }
+  body.system = [{ type: 'text', text: chatSystemPrompt(), cache_control: { type: 'ephemeral', ttl: '1h' } }];
+  applyThinking(body, provider);
   return body;
 }
 
@@ -436,10 +435,13 @@ function _fetchAnthropicStream(provider, body, signal) {
 // OpenAI-compatible `messages` array. `includeToolStuff` forwards
 // tool_calls/role:'tool' entries for the agentic web-search round trip.
 // Both callers need it (see CHANGELOG: "Battle-Modus agentic search 400").
+function chatSystemPrompt() {
+  const persona = state.config.profilesEnabled ? state.config.systemPrompt : '';
+  return [persona, clarificationInstruction].filter(Boolean).join('\n\n');
+}
+
 function _buildOpenAiApiMessages(messages, includeToolStuff) {
-  const apiMsgs = [];
-  // See _buildAnthropicBody() above: same master switch, same reasoning.
-  if (state.config.profilesEnabled && state.config.systemPrompt) apiMsgs.push({ role: 'system', content: state.config.systemPrompt });
+  const apiMsgs = [{ role: 'system', content: chatSystemPrompt() }];
   messages.forEach(m => {
     if (m.role === 'user' || m.role === 'assistant') {
       const msg = { role: m.role, content: m.content };
@@ -457,15 +459,13 @@ function _buildOpenAiApiMessages(messages, includeToolStuff) {
 // max_tokens/temperature; identical branch in both callers.
 function _applyOaiEffortAndTokens(reqBody, modelId, provider) {
   const isOSeries = usesOpenAIReasoningParameters(modelId);
-  const capable = isThinkingCapableForProvider(provider, modelId);
   if (isOSeries) {
-    reqBody.max_completion_tokens = effectiveMaxTokens();
-    if (state.config.thinkingEnabled && capable) reqBody.reasoning_effort = OAI_EFFORT[state.config.thinkingIntensity || 2];
+    reqBody.max_completion_tokens = effectiveMaxTokens(modelId);
   } else {
     reqBody.temperature = state.config.temperature;
-    reqBody.max_tokens = effectiveMaxTokens();
-    if (state.config.thinkingEnabled && capable) reqBody.reasoning_effort = OAI_EFFORT[state.config.thinkingIntensity || 2];
+    reqBody.max_tokens = effectiveMaxTokens(modelId);
   }
+  applyThinking(reqBody, provider);
 }
 
 // zhipu Accept-Language is opt-in (single-chat only, GLM thinking support).
@@ -486,11 +486,21 @@ async function _fetchOpenAiCompatStream(provider, endpoint, reqBody, extraHeader
   });
 }
 
+async function fetchQuestionStream(body, tool, send) {
+  const response = await send({ ...body, tools: [...(body.tools || []), tool] });
+  if ([400, 422, 501].includes(response.status)) {
+    const detail = await response.clone().text();
+    if (nativeToolsRejected(response.status, detail)) return send(body);
+  }
+  return response;
+}
+
 export async function _streamAIResponse(messages, provider, typingId, documentIds, opts) {
   // opts.prefixText: pre-formed markdown/HTML (e.g. the agentic web-search
   // tool trace) seeded as already-"streamed" text before the model's own
-  // live delta is appended — same trick used for the <thinking> block.
+  // live delta is appended.
   let assistantText = (opts && opts.prefixText) ? (opts.prefixText + '\n\n') : '', usageData = null;
+  const questionStream = clarificationStream();
   // runId: caller generates and passes it via opts.runId so it's known
   // even if this function throws before returning; falls back to
   // self-generating otherwise.
@@ -500,12 +510,10 @@ export async function _streamAIResponse(messages, provider, typingId, documentId
   const runAbortController = (opts && opts.abortController) || new AbortController();
   const run = {
     runId,
-    chatId: state.currentChatId,      // which chat this run belongs to
+    chatId: opts?.chatId ?? state.currentChatId,
     kind: 'chat',
     provider: provider && provider.type,
-    model: state.config.model,        // frozen NOW, never re-read from config.model later —
-                                 // fixes the "wrong model label if header is changed
-                                 // mid-stream" bug
+    model: opts?.model ?? state.config.model,
     abortController: runAbortController,
     text: '',
     thinkingText: '',
@@ -524,48 +532,48 @@ export async function _streamAIResponse(messages, provider, typingId, documentId
   syncComposerStreamingUI();
 
   if (provider.type === 'anthropic') {
-    const { modelId } = splitModelId(state.config.model);
-    const body = _buildAnthropicBody(modelId, messages);
-    const res = await _fetchAnthropicStream(provider, body, run.abortController.signal);
+    const { modelId } = splitModelId(run.model);
+    const body = _buildAnthropicBody(modelId, messages, provider);
+    const res = await fetchQuestionStream(body, anthropicClarificationTool,
+      request => _fetchAnthropicStream(provider, request, run.abortController.signal));
     if (!res.ok) throw new Error(`Anthropic ${res.status}: ${await res.text()}`);
-    const aiEl = appendEmptyAI(run.model, runId);
-    _moveTypingDotsToBubble(typingId, aiEl);
-    run.bubbleEl = aiEl;
+    attachStreamRow(run, typingId);
     let thinkingText = '', inThinkingBlock = false;
     for await (const line of _sseLines(res)) {
       if (!line.startsWith('data: ')) continue;
       try {
         const ev = JSON.parse(line.slice(6).trim());
+        questionStream.anthropic(ev);
         if (ev.type === 'message_start' && ev.message?.usage) {
           usageData = { ...(usageData || {}), ...ev.message.usage };
-          _updateRunText(runId, _streamStoredText(thinkingText, assistantText), usageData, thinkingText);
+          _updateRunText(runId, assistantText, usageData, thinkingText);
         }
         else if (ev.type === 'message_delta' && ev.usage) {
           usageData = { ...(usageData || {}), ...ev.usage };
-          _updateRunText(runId, _streamStoredText(thinkingText, assistantText), usageData, thinkingText);
+          _updateRunText(runId, assistantText, usageData, thinkingText);
         }
         else if (ev.type === 'content_block_start') { inThinkingBlock = ev.content_block?.type === 'thinking'; }
         else if (ev.type === 'content_block_stop') { inThinkingBlock = false; }
         else if (ev.type === 'content_block_delta') {
           if (ev.delta?.type === 'thinking_delta' && inThinkingBlock) {
             thinkingText += ev.delta.thinking || '';
-            { const liveBubble = _runBubbleEl(run); if (liveBubble) renderStreamingBubble(liveBubble.querySelector('.bubble'), thinkingText, assistantText); }
-            _updateRunText(runId, _streamStoredText(thinkingText, assistantText), usageData, thinkingText);
+            { const liveBubble = _runBubbleEl(run); if (liveBubble) renderStreamingBubble(liveBubble.querySelector('.bubble'), thinkingText, assistantText, run); }
+            _updateRunText(runId, assistantText, usageData, thinkingText);
           } else if (ev.delta?.type === 'text_delta') {
             assistantText += ev.delta.text;
-            { const liveBubble = _runBubbleEl(run); if (liveBubble) renderStreamingBubble(liveBubble.querySelector('.bubble'), thinkingText, assistantText); }
-            _updateRunText(runId, _streamStoredText(thinkingText, assistantText), usageData, thinkingText);
+            { const liveBubble = _runBubbleEl(run); if (liveBubble) renderStreamingBubble(liveBubble.querySelector('.bubble'), thinkingText, assistantText, run); }
+            _updateRunText(runId, assistantText, usageData, thinkingText);
             if (AUTO_SCROLL_DURING_STREAM) scrollToBottom();
           }
         }
       } catch {}
     }
     { const liveBubble = _runBubbleEl(run); if (liveBubble) _finalizeStreamingBubble(liveBubble.querySelector('.bubble'), assistantText); }
-    if (thinkingText) assistantText = `<thinking>\n${thinkingText}\n</thinking>\n\n` + assistantText;
+    recordThinking(provider, modelId, { reasoning: thinkingText });
 
   } else {
     const endpoint = getProviderEndpoint(provider);
-    const { modelId } = splitModelId(state.config.model);
+    const { modelId } = splitModelId(run.model);
     // includeToolStuff=true: this path forwards tool_calls/role:'tool'
     // messages unchanged (agentic web-search round trip). Dropping them
     // left a dangling tool_calls message with no matching result, which
@@ -580,43 +588,14 @@ export async function _streamAIResponse(messages, provider, typingId, documentId
     if (provider.type !== 'zhipu') {
       reqBody.stream_options = { include_usage: true };
     }
-    // GLM (z.ai) uses a different thinking shape than o-series/deepseek:
-    // it sets `thinking: { type: 'enabled' }` instead of `reasoning_effort`,
-    // and streams the reasoning trace via delta.reasoning_content.
-    if (provider.type === 'zhipu' && isThinkingCapable(modelId)) {
-      reqBody.thinking = { type: state.config.thinkingEnabled ? 'enabled' : 'disabled' };
-      delete reqBody.reasoning_effort;
-    }
-    // MiniMax has no reasoning_effort levels (thinks by default, M2.x
-    // can't disable) — send on/off `thinking.type` + `reasoning_split:
-    // true`, trace returned via delta.reasoning_details.
-    if (provider.type === 'minimax' && isThinkingCapable(modelId)) {
-      reqBody.thinking = { type: state.config.thinkingEnabled ? 'adaptive' : 'disabled' };
-      reqBody.reasoning_split = true;
-      delete reqBody.reasoning_effort;
-    }
-    // Mistral only documents 'none'/'high' for reasoning_effort (root-level
-    // field), so OAI_EFFORT's low/medium/high mapping doesn't apply. Native
-    // Magistral always reasons, no parameter needed.
-    if (provider.type === 'mistral') {
-      if (isMistralAdjustableThinkingModel(modelId)) {
-        reqBody.reasoning_effort = (state.config.thinkingEnabled && isThinkingCapable(modelId)) ? 'high' : 'none';
-      } else {
-        delete reqBody.reasoning_effort;
-      }
-    }
     const extraHeaders = _buildOpenAiExtraHeaders(provider, { zhipuAcceptLanguage: true });
-    const res = await _fetchOpenAiCompatStream(provider, endpoint, reqBody, extraHeaders, run.abortController.signal);
+    const res = await fetchQuestionStream(reqBody, openAIClarificationTool,
+      request => _fetchOpenAiCompatStream(provider, endpoint, request, extraHeaders, run.abortController.signal));
     if (!res.ok) throw await providerResponseError(provider, res, 0);
-    const aiEl = appendEmptyAI(run.model, runId);
-    _moveTypingDotsToBubble(typingId, aiEl);
-    run.bubbleEl = aiEl;
+    attachStreamRow(run, typingId);
     let thinkingText = '';
-    const isZhipu = provider.type === 'zhipu';
     const isMinimax = provider.type === 'minimax';
-    const isMistral = provider.type === 'mistral' && isThinkingCapable(modelId);
-    const isKiConnect = _isKiConnectProvider(provider);
-    const showsThinking = isZhipu || isMinimax || isMistral || isKiConnect;
+    const isMistral = provider.type === 'mistral';
     // MiniMax's delta.reasoning_details[].text arrives cumulative (each chunk
     // repeats everything so far), unlike GLM's incremental reasoning_content —
     // so track the previously-seen length to extract only the new suffix.
@@ -626,6 +605,7 @@ export async function _streamAIResponse(messages, provider, typingId, documentId
       const payload = line.slice(6).trim(); if (payload === '[DONE]') continue;
       try {
         const chunk = JSON.parse(payload);
+        questionStream.openAI(chunk.choices?.[0]?.delta?.tool_calls);
         const rawContent = chunk.choices?.[0]?.delta?.content;
         let delta = '', reasoningDelta = '';
         if (isMistral) {
@@ -634,12 +614,11 @@ export async function _streamAIResponse(messages, provider, typingId, documentId
           // Fall back to a reasoning_content field in case the streaming
           // shape follows the same convention as GLM/DeepSeek instead of
           // (or in addition to) chunked content — harmless either way.
-          reasoningDelta = parsed.reasoning || chunk.choices?.[0]?.delta?.reasoning_content || '';
+          reasoningDelta = parsed.reasoning || reasoningText(chunk.choices?.[0]?.delta);
         } else {
           delta = rawContent || '';
-          if (isZhipu || isKiConnect) {
-            reasoningDelta = chunk.choices?.[0]?.delta?.reasoning_content || '';
-          } else if (isMinimax) {
+          reasoningDelta = reasoningText(chunk.choices?.[0]?.delta);
+          if (!reasoningDelta && isMinimax) {
             const details = chunk.choices?.[0]?.delta?.reasoning_details;
             if (details && details.length) {
               const full = details.map(d => d.text || '').join('');
@@ -654,36 +633,30 @@ export async function _streamAIResponse(messages, provider, typingId, documentId
           thinkingText += reasoningDelta;
         }
         assistantText += delta;
-        if (showsThinking) {
-          // GLM / MiniMax: render live bubble with thinking block + assistant text
-          if (reasoningDelta || delta) {
-            { const liveBubble = _runBubbleEl(run); if (liveBubble) renderStreamingBubble(liveBubble.querySelector('.bubble'), thinkingText, assistantText); }
-            _updateRunText(runId, _streamStoredText(thinkingText, assistantText), usageData, thinkingText);
-            if (AUTO_SCROLL_DURING_STREAM) scrollToBottom();
-          }
-        } else if (delta) {
-          { const liveBubble = _runBubbleEl(run); if (liveBubble) renderStreamingBubble(liveBubble.querySelector('.bubble'), '', assistantText); }
-          _updateRunText(runId, assistantText, usageData, '');
+        if (reasoningDelta || delta) {
+          const liveBubble = _runBubbleEl(run);
+          if (liveBubble) renderStreamingBubble(liveBubble.querySelector('.bubble'), thinkingText, assistantText, run);
+          _updateRunText(runId, assistantText, usageData, thinkingText);
           if (AUTO_SCROLL_DURING_STREAM) scrollToBottom();
         }
         if (chunk.usage) {
+          recordThinking(provider, modelId, null, chunk.usage);
           const u = chunk.usage;
           // DeepSeek reports cache hits as prompt_cache_hit_tokens instead
           // of the standard field — fall back to it or savings read 0.
           usageData = { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens, cache_read_input_tokens: u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0 };
-          _updateRunText(runId, showsThinking ? _streamStoredText(thinkingText, assistantText) : assistantText, usageData, showsThinking ? thinkingText : '');
+          _updateRunText(runId, assistantText, usageData, thinkingText);
         }
       } catch {}
     }
     { const liveBubble = _runBubbleEl(run); if (liveBubble) _finalizeStreamingBubble(liveBubble.querySelector('.bubble'), assistantText); }
-    if (showsThinking && thinkingText) {
-      assistantText = `<thinking>\n${thinkingText}\n</thinking>\n\n` + assistantText;
-    }
+    recordThinking(provider, modelId, { reasoning: thinkingText, content: assistantText });
   }
 
-  _finishLiveStreamUI();
+  _finishLiveStreamUI(run);
   run.status = 'done';
   run.text = assistantText;
+  run.questions = questionStream.questions();
   // Return the run's CURRENT bubble (may be reattached or null if not on
   // screen), never the originally-captured node, which may be detached.
   return { text: assistantText, usage: usageData, el: run.bubbleEl, runId };
@@ -699,13 +672,13 @@ export function _findBattleTileBubble(battleId, siblingIdx) {
 
 export function _resolveBattleDefault(chat, msg) {
   if (msg._winnerChosen) return; // user already picked explicitly
-  const defIdx = (msg._battleDoneOrder && msg._battleDoneOrder.length) ? msg._battleDoneOrder[0] : 0;
+  const order = msg._battleDoneOrder || [];
+  const defIdx = order.find(i => !msg._siblings[i].error && !msg._siblings[i]._aborted)
+    ?? order.find(i => !msg._siblings[i].error) ?? order[0] ?? 0;
   const variant = msg._siblings[defIdx] || msg._siblings[0];
   if (!variant) return;
   msg._siblingIdx = defIdx;
-  msg.content   = variant.content;
-  msg._model    = variant._model;
-  msg._usage    = variant._usage;
+  applySiblingVariant(msg, variant);
 }
 
 export async function _streamBattleVariant(chat, msg, i, provider, modelId, messages, prefixText) {
@@ -713,7 +686,7 @@ export async function _streamBattleVariant(chat, msg, i, provider, modelId, mess
   const runId = _makeRunId(chat.id);
   const run = {
     runId, chatId: chat.id, kind: 'battle-variant',
-    provider: provider.type, model: modelId,
+    provider: provider.type, model: sibling._model,
     abortController: new AbortController(),
     text: '', thinkingText: '', usage: null, status: 'running',
     bubbleEl: _findBattleTileBubble(msg._battleId, i),
@@ -726,18 +699,21 @@ export async function _streamBattleVariant(chat, msg, i, provider, modelId, mess
   // _runBattleVariant) is seeded into the visible text up front, same as
   // the single-model path's opts.prefixText in _runStreamAndAttach.
   let assistantText = prefixText ? (prefixText + '\n\n') : '', usageData = null, thinkingText = '';
+  const questionStream = clarificationStream();
   run.text = assistantText;
   sibling.content = assistantText;
   try {
     if (provider.type === 'anthropic') {
-      const body = _buildAnthropicBody(modelId, messages);
-      const res = await _fetchAnthropicStream(provider, body, run.abortController.signal);
+      const body = _buildAnthropicBody(modelId, messages, provider);
+      const res = await fetchQuestionStream(body, anthropicClarificationTool,
+        request => _fetchAnthropicStream(provider, request, run.abortController.signal));
       if (!res.ok) throw new Error(`Anthropic ${res.status}: ${await res.text()}`);
       let inThinkingBlock = false;
       for await (const line of _sseLines(res)) {
         if (!line.startsWith('data: ')) continue;
         try {
           const ev = JSON.parse(line.slice(6).trim());
+          questionStream.anthropic(ev);
           if (ev.type === 'message_start' && ev.message?.usage) usageData = { ...(usageData || {}), ...ev.message.usage };
           else if (ev.type === 'message_delta' && ev.usage) usageData = { ...(usageData || {}), ...ev.usage };
           else if (ev.type === 'content_block_start') inThinkingBlock = ev.content_block?.type === 'thinking';
@@ -750,7 +726,7 @@ export async function _streamBattleVariant(chat, msg, i, provider, modelId, mess
         run.text = assistantText; run.thinkingText = thinkingText; run.usage = usageData;
         sibling.content = assistantText;
         const bubbleEl = _runBubbleEl(run);
-        if (bubbleEl) renderStreamingBubble(bubbleEl, thinkingText, assistantText);
+        if (bubbleEl) renderStreamingBubble(bubbleEl, thinkingText, assistantText, run);
       }
     } else {
       const endpoint = getProviderEndpoint(provider);
@@ -763,38 +739,48 @@ export async function _streamBattleVariant(chat, msg, i, provider, modelId, mess
       _applyOaiEffortAndTokens(reqBody, modelId, provider);
       if (provider.type !== 'zhipu') reqBody.stream_options = { include_usage: true };
       const extraHeaders = _buildOpenAiExtraHeaders(provider);
-      const res = await _fetchOpenAiCompatStream(provider, endpoint, reqBody, extraHeaders, run.abortController.signal);
+      const res = await fetchQuestionStream(reqBody, openAIClarificationTool,
+        request => _fetchOpenAiCompatStream(provider, endpoint, request, extraHeaders, run.abortController.signal));
       if (!res.ok) throw await providerResponseError(provider, res, 0);
       for await (const line of _sseLines(res)) {
         if (!line.startsWith('data: ')) continue;
         const payload = line.slice(6).trim(); if (payload === '[DONE]') continue;
         try {
           const chunk = JSON.parse(payload);
-          const delta = chunk.choices?.[0]?.delta?.content || '';
+          const part = chunk.choices?.[0]?.delta;
+          questionStream.openAI(part?.tool_calls);
+          const parsed = provider.type === 'mistral' ? parseMistralContent(part?.content) : null;
+          const delta = parsed?.text ?? part?.content ?? '';
+          thinkingText += parsed?.reasoning || reasoningText(part);
+          recordThinking(provider, modelId, chunk.choices?.[0]?.delta, chunk.usage);
           assistantText += delta;
           if (chunk.usage) {
             const u = chunk.usage;
             usageData = { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens, cache_read_input_tokens: u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0 };
           }
         } catch {}
-        run.text = assistantText; run.usage = usageData;
+        run.text = assistantText; run.thinkingText = thinkingText; run.usage = usageData;
         sibling.content = assistantText;
         const bubbleEl = _runBubbleEl(run);
-        if (bubbleEl) renderStreamingBubble(bubbleEl, '', assistantText);
+        if (bubbleEl) renderStreamingBubble(bubbleEl, thinkingText, assistantText, run);
       }
     }
     { const bubbleEl = _runBubbleEl(run); if (bubbleEl) _finalizeStreamingBubble(bubbleEl, assistantText); }
-    sibling.content = assistantText || bt('battle.pending');
-    sibling._model = modelId;
+    sibling.content = assistantText;
     sibling._usage = usageData || undefined;
   } catch (e) {
     if (e.name === 'AbortError') {
       sibling.content = assistantText || bt('battle.aborted');
-      sibling._model = modelId;
+      sibling._aborted = true;
+      sibling._usage = usageData || undefined;
     } else {
       sibling.error = btf('battle.errorPrefix', { e: e.message || String(e) });
     }
   } finally {
+    if (thinkingText) sibling._thinking = thinkingText;
+    else Object.assign(sibling, splitThinking(sibling.content));
+    if (!sibling._aborted && !sibling.error) Object.assign(sibling, extractClarification(sibling.content, questionStream.questions()));
+    transferThinkingView(run, sibling);
     sibling._pending = false;
     run.status = 'done';
     if (!msg._battleDoneOrder) msg._battleDoneOrder = [];
@@ -946,7 +932,12 @@ export async function sendBattleMessage(text, att, modelIds) {
   save();
   renderSidebar();
   syncComposerStreamingUI();
-  if (chat === currentChat()) { renderMessages(chat.messages); setStatus('green'); }
+  if (chat === currentChat()) {
+    renderMessages(chat.messages);
+    setStatus('green');
+    const winner = battleMsg._siblings[battleMsg._siblingIdx];
+    if (winner && !winner.error && !winner._aborted) notifyAssistantReply(chat, winner.content);
+  }
 }
 
 export var _regenerateOverride = null;
@@ -977,7 +968,8 @@ export async function regenerateOriginal(idx) {
     // Note (_note/_noteOpen) is per-variant, just like content/_model/_usage —
     // otherwise a note stays "stuck" to the node and shows up again on every
     // regenerated version instead of only on the version it was written for.
-    msg._siblings=[{content:msg.content,_model:msg._model,_usage:msg._usage,_note:msg._note,_noteOpen:msg._noteOpen,tail:originalTail}];
+    msg._siblings=[{content:msg.content,_thinking:msg._thinking,_clarification:msg._clarification,_incomplete:msg._incomplete,_model:msg._model,_usage:msg._usage,_note:msg._note,_noteOpen:msg._noteOpen,tail:originalTail}];
+    transferThinkingView(msg, msg._siblings[0]);
     msg._siblingIdx=0;
     // Remove those messages from whichever container they live in — now owned by tail
     _pruneAfter(chat, msg);
@@ -1019,7 +1011,8 @@ export function _pruneAfter(chat, targetMsg) {
 export async function rerunFromUserMsg(userMsg) {
   if(!state.currentChatId) newChat();
   const chat=currentChat(); if(!chat) return;
-  const provider=providerForModel(state.config.model)||state.providers[0];
+  const model = state.config.model;
+  const provider=providerForModel(model)||state.providers[0];
   if(!provider||!providerReady(provider)){toast(t('js.noProvider'));openProviderPanel();return;}
   if(provider.enabled===false){toast(t('js.providerDisabledToast'));openProviderPanel();return;}
 
@@ -1043,10 +1036,10 @@ export async function rerunFromUserMsg(userMsg) {
       .map(m=>({role:m.role,content:_toOpenAIContent(m.content, provider)}));
   }
   if (isAgenticWebMode()) {
-    const { msgs: augmentedMessages, traceHtml } = await runAgenticWebToolLoop(messages, provider);
-    await _runStreamAndAttach(chat, augmentedMessages, provider, typingId, [], { prefixText: traceHtml });
+    const { msgs: augmentedMessages, traceHtml } = await runAgenticWebToolLoop(messages, provider, splitModelId(model).modelId);
+    await _runStreamAndAttach(chat, augmentedMessages, provider, typingId, [], { model, prefixText: traceHtml });
   } else {
-    await _runStreamAndAttach(chat, messages, provider, typingId, []);
+    await _runStreamAndAttach(chat, messages, provider, typingId, [], { model });
   }
 }
 
@@ -1271,9 +1264,13 @@ export async function sendMessageOriginal() {
 
 export async function sendMessageCore(text, att) {
   if(!state.currentChatId) newChat();
+  const chat = currentChat();
+  const model = state.config.model;
+  const agenticWeb = isAgenticWebMode();
+  const useWebSearch = !agenticWeb && shouldUseWebSearch(text);
   const empty=document.getElementById('emptyState');
   if(empty) empty.style.display='none';
-  const provider=providerForModel(state.config.model)||state.providers[0];
+  const provider=providerForModel(model)||state.providers[0];
   const isKiConnect=provider?.type==='kiconnect-nrw'||(provider?.type==='openai-compat'&&(provider.serverUrl||'').includes('kiconnect.nrw'));
   const documentIds=[];
   let webSearch = null;
@@ -1294,16 +1291,24 @@ export async function sendMessageCore(text, att) {
     }
     return text;
   })();
-  const chatEarly=currentChat();
-  const activeContainerEarly = getActiveContainer(chatEarly);
+  const activeContainer = getActiveContainer(chat);
   const userMsgForStorage={ role:'user', content: previewContent, _files: fileNames0.length?fileNames0:undefined };
-  activeContainerEarly.push(userMsgForStorage);
-  if(chatEarly.messages.length===1){chatEarly.title='…';renderSidebar();autoGenerateChatTitle(chatEarly,text);}
-  const previewIdx=getActivePath(chatEarly).length-1;
+  activeContainer.push(userMsgForStorage);
+  if(chat.messages.length===1){chat.title='…';renderSidebar();autoGenerateChatTitle(chat,text);}
+  const activePath = getActivePath(chat);
+  const previewIdx=activePath.length-1;
   const previewMsgEl=buildMsgEl({role:'user',content:previewContent,_files:fileNames0},previewIdx);
   appendToMessages(previewMsgEl);
   typesetMath(previewMsgEl);
   scrollToBottom();
+
+  const readableUrls = extractReadableHttpUrls(text);
+  const selectedReadableUrls = state.config.webLinkEnabled
+    ? readableUrls.filter(url => state.selectedLinkUrls.has(url) || state.selectedLinkUrls.size === 0)
+    : [];
+  state.selectedLinkUrls.clear();
+  state.ignoredLinkUrls.clear();
+  renderDetectedLinks();
 
   for(const a of att){
     if(a.type==='pdf-b64'&&a.pdfMode==='b64'&&isKiConnect&&a.rawBuf){
@@ -1326,16 +1331,12 @@ export async function sendMessageCore(text, att) {
   let userContent=_uc;
   const fileNames=_fn;
 
-  const readableUrls = extractReadableHttpUrls(text);
-  const selectedReadableUrls = state.config.webLinkEnabled
-    ? readableUrls.filter(url => state.selectedLinkUrls.has(url) || state.selectedLinkUrls.size === 0)
-    : [];
   linkedPages = selectedReadableUrls.length ? await fetchLinkedPagesFromText(text, selectedReadableUrls) : [];
   if (linkedPages.length) {
     userContent = buildLinkedPageAugmentedContent(userContent, linkedPages);
   }
 
-  if (!isAgenticWebMode() && shouldUseWebSearch(text)) {
+  if (useWebSearch) {
     try {
       toast(t('web.searching'));
       webSearch = await performWebSearch(text);
@@ -1398,7 +1399,6 @@ export async function sendMessageCore(text, att) {
   userMsgForStorage._webSources = webSourceChips.length?webSourceChips:undefined;
   const kbSourceChips = kbResult?.sources || [];
   userMsgForStorage._kbSources = kbSourceChips.length?kbSourceChips:undefined;
-  const chat=currentChat();
 
   // Only the web-source chip row is new (depends on the just-finished
   // search) — patch it into the already-rendered bubble instead of
@@ -1416,11 +1416,7 @@ export async function sendMessageCore(text, att) {
       bubbleEl.appendChild(buildKbSourcesRow(kbSourceChips));
     }
   }
-  state.selectedLinkUrls.clear();
-  state.ignoredLinkUrls.clear();
-  renderDetectedLinks();
-
-  const typingId=showTyping();
+  const typingId = chat === currentChat() ? showTyping() : null;
   // No global isStreaming/abortController — the run _streamAIResponse
   // creates below IS this chat's streaming state (see isChatStreaming);
   // the composer/sidebar update themselves once that run registers.
@@ -1430,7 +1426,6 @@ export async function sendMessageCore(text, att) {
   // Use getActivePath so the API receives the correct branch history, not the raw tree array.
   // chat.messages is a tree (sibling nodes with tails); only getActivePath() flattens it
   // along the currently selected branch — essential for regenerate / sibling navigation.
-  const activePath = getActivePath(chat);
   if(provider.type==='anthropic'){
     messages=[];
     activePath.slice(0,-1).forEach(m=>{if(m.role==='user'||m.role==='assistant')messages.push({role:m.role,content:_toAnthropicContent(m.content)});});
@@ -1448,14 +1443,14 @@ export async function sendMessageCore(text, att) {
   if (kbWasRequested && typeof kbClearActiveSelection === 'function') {
     kbClearActiveSelection();
   }
-  if (isAgenticWebMode()) {
+  if (agenticWeb) {
     // Let the model decide for itself (via web_search/fetch_url tools)
     // whether this message needs a lookup, before generating the reply
     // the person actually sees — see runAgenticWebToolLoop() above.
-    const { msgs: augmentedMessages, traceHtml } = await runAgenticWebToolLoop(messages, provider);
-    await _runStreamAndAttach(chat, augmentedMessages, provider, typingId, documentIds, { prefixText: traceHtml });
+    const { msgs: augmentedMessages, traceHtml } = await runAgenticWebToolLoop(messages, provider, splitModelId(model).modelId);
+    await _runStreamAndAttach(chat, augmentedMessages, provider, typingId, documentIds, { model, prefixText: traceHtml });
   } else {
-    await _runStreamAndAttach(chat, messages, provider, typingId, documentIds);
+    await _runStreamAndAttach(chat, messages, provider, typingId, documentIds, { model });
   }
 }
 

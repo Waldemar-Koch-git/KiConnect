@@ -31,10 +31,8 @@ export function updateWebSearchButton(searching=false) {
   const mode = state.config.webSearchMode || 'manual';
   const active = mode === 'agentic' || state.config.webSearchEnabled;
   btn.classList.toggle('active', active && mode !== 'off' && !project);
-  // Distinct visual state in project/agent mode: this button's own setting
-  // has no effect there (the agent has its own web_search/fetch_url tools,
-  // gated separately in ⚙ Agent Settings — see agent.js toolSchema()), so it
-  // must not look "on"/"off" as if it did.
+  // Keep the explanation reachable in project chats. The protected
+  // dispatcher does not offer web tools.
   btn.classList.toggle('agent-scope', !!project);
   btn.classList.toggle('link-active', !!state.config.webLinkEnabled && getSelectedReadableUrls().length > 0);
   btn.classList.toggle('searching', searching);
@@ -42,16 +40,14 @@ export function updateWebSearchButton(searching=false) {
   // popover's clarification banner (see syncWebContextPopover) is reachable.
   btn.disabled = (mode === 'off' && !project) || searching;
   btn.textContent = searching ? '...' : (project ? '🤖 Web' : (mode === 'agentic' ? 'Web 🕵🏻🌐' : 'Web ▾'));
-  btn.title = project ? t('web.agentModeTitle') : t('web.buttonTitle');
+  btn.title = project ? t('agent.runOmissions') : t('web.buttonTitle');
   syncWebContextPopover();
 }
 
 export function toggleWebSearch() {
-  // In project/agent mode this toggle doesn't govern anything the agent
-  // reads (see updateWebSearchButton) — redirect to the real control
-  // instead of silently flipping a setting with no effect.
+  // The normal chat's search settings never apply to a protected run.
   if (focusedAgentProject()) {
-    toast(t('web.agentModeToast'));
+    toast(t('agent.runOmissions'));
     return;
   }
   if ((state.config.webSearchMode || 'manual') === 'off') {
@@ -79,7 +75,7 @@ export function syncWebContextPopover() {
   if (notice) {
     notice.hidden = !project;
     const label = document.getElementById('webContextAgentNoticeText');
-    if (label) label.textContent = project ? t('web.agentModeNotice') : '';
+    if (label) label.textContent = project ? t('agent.runOmissions') : '';
   }
   // Hide the manual/agentic/link controls entirely while a project is
   // focused instead of leaving them visible-but-inert — they read/write
@@ -467,9 +463,7 @@ export async function performWebSearch(query) {
   const cached = webSearchCache.get(cacheKey);
   if (cached && Date.now() - cached.time < 30 * 60 * 1000) return cached.value;
 
-  // Reset "searching…" in a finally around the ENTIRE search, not just per
-  // caller — agent mode's web_search tool calls performWebSearch() directly
-  // with no reset, previously leaving the Web button stuck on "...".
+  // Reset the button in finally even if the search fails.
   updateWebSearchButton(true);
   try {
     return await performWebSearchInner(engine, key, locale, count, q, cacheKey);
@@ -660,7 +654,7 @@ export async function fetchLinkedPage(url) {
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const raw = await res.text();
   let title = url, text = raw;
-  if (contentType.includes('html') || /^\s*<!doctype html|<html[\s>]/i.test(raw)) {
+  if (res.headers.get('X-KiConnect-Page') === 'html' || contentType.includes('html') || /^\s*<!doctype html|<html[\s>]/i.test(raw)) {
     const doc = new DOMParser().parseFromString(raw, 'text/html');
     title = doc.querySelector('meta[property="og:title"]')?.content || doc.querySelector('title')?.textContent || url;
     text = readablePageText(doc);
